@@ -4,7 +4,7 @@ use super::pattern::{find_plain, Cap, Matcher, PatErr, SPECIALS};
 use crate::error::Error;
 use crate::fmt::fmt_number;
 use crate::value::Value;
-use crate::vm::{Args, NativeFn, Vm, MAX_STR_LEN};
+use crate::vm::{Args, NativeFn, Vm, BYTES_PER_FUEL, MAX_STR_LEN};
 
 pub(super) fn open<H>(vm: &mut Vm<H>) {
     let funcs: &[(&str, NativeFn<H>)] = &[
@@ -92,11 +92,16 @@ fn rep<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     {
         let sb = vm.str_bytes(s).unwrap();
         let sepb = sep.and_then(|x| vm.str_bytes(x)).unwrap_or(b"");
-        for k in 0..n {
-            if k > 0 {
-                out.extend_from_slice(sepb);
-            }
+        out.extend_from_slice(sb);
+        if n > 1 {
+            out.extend_from_slice(sepb);
             out.extend_from_slice(sb);
+            // Everything after the first copy is whole separator-and-copy units,
+            // so doubling that region keeps it whole; it beats n small copies.
+            while out.len() < total as usize {
+                let take = (out.len() - sb.len()).min(total as usize - out.len());
+                out.extend_from_within(sb.len()..sb.len() + take);
+            }
         }
     }
     let r = vm.new_str(&out)?;
@@ -216,9 +221,9 @@ fn find_aux<H>(vm: &mut Vm<H>, a: Args, find: bool) -> Result<(), Error> {
     let plain = find && vm.arg(&a, 3).truthy();
     let pb = vm.strings.get(p.as_index());
     if find && (plain || !pb.iter().any(|c| SPECIALS.contains(c))) {
-        let r = find_plain(vm.strings.get(s.as_index()), pb, init - 1);
         let plen = pb.len();
-        vm.charge((ls / 64) as u64)?;
+        vm.charge((ls + 1 - init) as u64 / BYTES_PER_FUEL)?;
+        let r = find_plain(vm.strings.get(s.as_index()), vm.strings.get(p.as_index()), init - 1);
         return match r {
             Some(i) => {
                 vm.ret(Value::int(i as i64 + 1));

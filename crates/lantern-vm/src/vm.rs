@@ -40,6 +40,10 @@ pub const MAX_NATIVE_DEPTH: u32 = 200;
 pub const MAX_NATIVE_STACK: usize = 512 * 1024;
 /// Hard cap on any single string.
 pub const MAX_STR_LEN: usize = 1 << 30;
+/// Bytes a string operation may copy, hash or compare for one unit of fuel.
+/// Measured: an instruction costs about 2 ns and building a string about 0.25
+/// to 0.6 ns per byte, so 8 bytes keep byte work near the instruction rate.
+pub const BYTES_PER_FUEL: u64 = 8;
 /// Hops through `__index` / `__newindex` tables before giving up.
 const MAX_META_CHAIN: usize = 100;
 /// Free registers kept above every frame for natives' convenience.
@@ -276,11 +280,13 @@ impl<H> Vm<H> {
 
     // ---- strings ----
 
-    /// Interns bytes; checks the memory limit when the string is new.
+    /// Interns bytes, charging fuel for them; checks the memory limit when the
+    /// string is new.
     pub fn new_str(&mut self, b: &[u8]) -> Result<Value, Error> {
         if b.len() > MAX_STR_LEN {
             return Err(self.error_msg("resulting string too large"));
         }
+        self.charge(b.len() as u64 / BYTES_PER_FUEL)?;
         let (id, added) = self.strings.intern(b);
         if added && self.limits.max_memory != 0 {
             self.check_memory()?;
@@ -290,6 +296,7 @@ impl<H> Vm<H> {
 
     /// Bytes `a..b` of string `s` as a string, without an intermediate copy.
     pub fn sub_str(&mut self, s: Value, a: usize, b: usize) -> Result<Value, Error> {
+        self.charge(b.saturating_sub(a) as u64 / BYTES_PER_FUEL)?;
         let (id, added) = self.strings.intern_sub(s.as_index(), a, b);
         if added && self.limits.max_memory != 0 {
             self.check_memory()?;

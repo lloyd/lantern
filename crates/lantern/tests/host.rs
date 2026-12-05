@@ -45,6 +45,33 @@ fn fuel_stops_infinite_loops() {
 }
 
 #[test]
+fn byte_work_costs_fuel() {
+    // Each loop touches a megabyte per iteration.  At 8 bytes per unit of
+    // fuel, 2 million fuel covers at most 16 of them, whatever the operation.
+    let loops = [
+        "s = big .. (n % 2)",
+        "s = string.rep('x', 1000000)",
+        "s = string.rep('ab', 300000, ',')",
+        "s = big:upper()",
+        "s = big:lower()",
+        "s = big:reverse()",
+        "s = big:sub(1 + n % 2)",
+        "s = big:gsub('x', 'y')",
+        "s = string.format('%s%d', big, n % 2)",
+        "s = big:find('y', 1, true)",
+        "s = big:find('y')",
+    ];
+    for body in loops {
+        let mut vm = vm_with(Limits { fuel: 2_000_000, ..Limits::default() });
+        let src = format!("big = string.rep('x', 1000000) n = 0 while true do n = n + 1 local {body} end");
+        let e = vm.exec(src.as_bytes(), Some("t")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Fuel, "{body}: {e}");
+        let n = vm.get_global("n").as_int();
+        assert!(n <= 16, "{body} ran {n} times on 2 million fuel");
+    }
+}
+
+#[test]
 fn fuel_is_deterministic() {
     let src = b"local s = 0 for i = 1, 1000 do s = s + i end return s";
     let mut a = vm_with(Limits::default());
