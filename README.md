@@ -25,6 +25,7 @@ crates/lantern-syntax     lexer, parser, syntax tree (src/lexer.rs, parser.rs, a
 crates/lantern-compiler   single-pass register bytecode compiler and disassembler
 crates/lantern-vm         values, tables, strings, VM, GC, coroutines, limits, stdlib
 crates/lantern            the public facade (src/lib.rs) and the `lantern` CLI (src/main.rs)
+tests/lua                 self-checking Lua conformance scripts
 wip/                      SOWs in flight (empty = nothing in flight)
 ```
 
@@ -58,3 +59,5 @@ Everything else is absent on purpose: no `io`, `os`, `debug`, `load`, `require`,
 - Kept exceptions to Lua 5.4: any primary expression may take suffixes (`"x":upper()`), only LF counts as a line break, and `coroutine.running()` returns `nil, true` on the main thread.
 
 **Host API** (`crates/lantern/src/lib.rs` re-exports `lantern-vm`): `Vm::new(limits, host_state)`, `open_stdlib`, `exec`, `load`, `call`, `resume`, `register` and `native_closure` for natives, `get_global`/`set_global`, table and string helpers, `pin`, `collect`, `gc_counts`, `memory_used`, `memory_peak`, `refuel`, `fuel_left`, RNG state get/set. Errors carry a kind (`Runtime`, `Syntax`, `Fuel`, `StackOverflow`, `Memory`), the script's error value and a rendered `chunk:line: message`.
+
+**Tests.** `cargo test` runs unit tests in each crate, `crates/lantern/tests/host.rs` (limits, fuel, GC, determinism, natives, host yields) and `crates/lantern/tests/conformance.rs`, which runs every `tests/lua/*.lua` script. Scripts check themselves with `assert` and end by printing `<name> ok`. Scripts not starting with `-- lantern-only` must also pass under the reference `lua5.4` when it is installed.
