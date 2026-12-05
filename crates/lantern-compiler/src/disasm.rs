@@ -23,10 +23,11 @@ fn write_proto(p: &Proto, depth: usize, out: &mut String) {
     let name = p.name.clone().unwrap_or_else(|| if depth == 0 { "main".into() } else { "(anonymous)".into() });
     let _ = writeln!(
         out,
-        "{pad}; function {name} ({}:{}) — {} params, {} slots, {} upvalues, {} constants",
+        "{pad}; function {name} ({}:{}) — {}{} params, {} slots, {} upvalues, {} constants",
         p.chunk,
         p.line_defined,
         p.nparams,
+        if p.is_vararg { "+..." } else { "" },
         p.max_stack,
         p.upvals.len(),
         p.consts.len()
@@ -79,6 +80,7 @@ fn write_proto(p: &Proto, depth: usize, out: &mut String) {
             }
             Op::Return => format!("R{a} [{} ret]", if b == 0 { "var".to_string() } else { (b - 1).to_string() }),
             Op::Return0 => String::new(),
+            Op::VarArg => format!("R{a} [{} values]", if c == 0 { "all".to_string() } else { (c - 1).to_string() }),
             Op::Return1 => format!("R{a}"),
             Op::ForPrep => format!("R{a} -> {}", pc + bx(i) + 2),
             Op::ForLoop | Op::TForLoop => format!("R{a} -> {}", pc + 1 - bx(i)),

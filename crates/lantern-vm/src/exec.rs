@@ -62,6 +62,7 @@ mod ops {
     pub const RETURN: u8 = Op::Return as u8;
     pub const RETURN0: u8 = Op::Return0 as u8;
     pub const RETURN1: u8 = Op::Return1 as u8;
+    pub const VARARG: u8 = Op::VarArg as u8;
     pub const FORPREP: u8 = Op::ForPrep as u8;
     pub const FORLOOP: u8 = Op::ForLoop as u8;
     pub const TFORCALL: u8 = Op::TForCall as u8;
@@ -589,7 +590,7 @@ impl<H> Vm<H> {
                         let nargs = if b(i) != 0 { b(i) - 1 } else { self.top - func - 1 };
                         let wanted = c(i) as i32 - 1;
                         savepc!();
-                        if r!(a).is_func() {
+                        if r!(a).is_func() && !(*self.heap.closures.items.get_unchecked(r!(a).as_index() as usize).proto).is_vararg {
                             // `push_frame` and `load_frame!` fused for the common case.
                             // A raw pointer: growing the value stack below does not touch the arena.
                             let cl: *const Closure = self.heap.closures.items.as_ptr().add(r!(a).as_index() as usize);
@@ -606,7 +607,7 @@ impl<H> Vm<H> {
                                 *stack.add(nbase + j) = Value::NIL;
                             }
                             upv = (*cl).upvals.as_ptr();
-                            self.frames.push(Frame { cl: r!(a).as_index(), proto: (*cl).proto, upv, base: nbase, ret: func, pc: 0, nresults: wanted, flags: 0 });
+                            self.frames.push(Frame { cl: r!(a).as_index(), proto: (*cl).proto, upv, base: nbase, ret: func, pc: 0, nresults: wanted, flags: 0, nvar: 0 });
                             proto = (*cl).proto;
                             base = nbase;
                             regs = stack.add(nbase);
@@ -650,6 +651,28 @@ impl<H> Vm<H> {
                             regs = stack.add(base);
                         } else {
                             do_return!(base + a, 1)
+                        }
+                    }
+                    ops::VARARG => {
+                        let nvar = self.frames.get_unchecked(self.frames.len() - 1).nvar as usize;
+                        let src = base - nvar;
+                        let want = c(i);
+                        if want == 0 {
+                            fuel -= nvar as i64;
+                            check_fuel!();
+                            let end = base + a + nvar;
+                            if end + crate::vm::STACK_SLACK > self.stack.len() {
+                                self.grow_stack(end + crate::vm::STACK_SLACK);
+                                stack = self.stack.as_mut_ptr();
+                                regs = stack.add(base);
+                            }
+                            // The varargs end at `base`, so source and destination never overlap.
+                            std::ptr::copy_nonoverlapping(stack.add(src), regs.add(a), nvar);
+                            self.top = end;
+                        } else {
+                            for j in 0..want - 1 {
+                                r!(a + j) = if j < nvar { *stack.add(src + j) } else { Value::NIL };
+                            }
                         }
                     }
                     ops::FORPREP => {

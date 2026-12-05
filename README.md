@@ -15,7 +15,7 @@ Lantern is the scripting language AI agents use to write adapters: short program
 5. **Only Lua and Rust in the tree,** plus Cargo manifests and these markdown files. Test expectations and the benchmark baseline are Lua. *Why:* one toolchain to trust, and the language checks its own data.
 6. **Determinism is a contract.** Nothing a script can observe may depend on addresses, hashing, time, the OS or the environment. *Why:* adapters must replay exactly.
 7. **No script can hurt the host.** Every loop, recursion, native helper and allocation a script can drive is bounded by fuel, depth, stack bytes or memory, and reports an error instead of aborting. *Why:* the code is written by machines and not reviewed line by line.
-8. **The dialect is fixed by the scripting-runtime spec.** Keep its [K] behaviour, never reproduce a [D] defect, and take Lua 5.4 behaviour for [C] quirks, except the three exceptions listed under Dialect. *Why:* agents learn one language and it must not move under them.
+8. **The dialect is fixed by the scripting-runtime spec.** Keep its [K] behaviour except the reversals listed under Dialect, never reproduce a [D] defect, and take Lua 5.4 behaviour for [C] quirks except the three exceptions listed there. *Why:* agents learn one language and it must not move under them.
 9. **Performance is locked.** `cargo run --release -p lantern-bench -- --check` must pass before a change lands; the baseline moves only in a commit that says why. *Why:* speed lost silently is never found again.
 10. **Who rules:** Lloyd Hilaiel accepts SOWs and amendments to Purpose and Rules.
 
@@ -37,7 +37,7 @@ wip/                      SOWs in flight (empty = nothing in flight)
 
 **Execution.** Script calls push frames in the same loop; natives are Rust functions `fn(&mut Vm<H>, Args) -> Result<(), Error>`. `pcall` is a protected frame, not a nested loop. Metamethods, sort comparators and host calls re-enter the VM; re-entry is bounded by depth (200) and by 512 KiB of host stack. Coroutines (`vm.rs`) swap the live stack, frames and open upvalues; open upvalues belong to their thread and survive switches. Yielding across a native boundary raises `attempt to yield across a native-call boundary`. A native can suspend the running coroutine with `Vm::request_yield`, which is how a host offers synchronous-looking async calls.
 
-**Limits** (`Limits` in `vm.rs`): `fuel` instructions (default 10 000 000, decremented per instruction and checked at back-edges and calls), `max_call_depth` frames per thread (default 256), `max_memory` bytes (default 0, unlimited). Natives charge fuel for their own work: pattern-matcher steps, sort comparisons, bytes built. Fuel exhaustion can be caught by `pcall` but the budget stays spent, so a script can never escape it; only `Vm::refuel` restores it. Every failed top-level run unwinds completely.
+**Limits** (`Limits` in `vm.rs`): `fuel` instructions (default 10 000 000, decremented per instruction and checked at back-edges and calls), `max_call_depth` frames per thread (default 256), `max_memory` bytes (default 0, unlimited). Natives charge fuel for their own work: pattern-matcher steps, sort comparisons, bytes built, values copied by varargs and `table.unpack`. Fuel exhaustion can be caught by `pcall` but the budget stays spent, so a script can never escape it; only `Vm::refuel` restores it. Every failed top-level run unwinds completely.
 
 **Garbage collection** (`gc.rs`, `heap.rs`) is stop-the-world mark and sweep over per-kind arenas with alive and mark bitmaps and LIFO free lists, so slot reuse is deterministic. It runs only at safe points (table and closure creation, concatenation, after native calls) when live objects pass twice the count after the last collection. Natives may hold values in Rust locals until they return; hosts keep values across calls with `Vm::pin`. Strings are never collected.
 
@@ -45,23 +45,24 @@ wip/                      SOWs in flight (empty = nothing in flight)
 
 | Namespace | Members |
 |---|---|
-| globals | `print ipairs pairs type tostring tonumber pcall error assert setmetatable getmetatable rawget rawset rawequal` |
+| globals | `print ipairs pairs select type tostring tonumber pcall error assert setmetatable getmetatable rawget rawset rawequal` |
 | `math` | `random randomseed sin cos atan atan2 abs sqrt floor ceil min max log deg rad pi huge` |
 | `string` | `format sub len rep byte char upper lower find match gsub gmatch reverse` |
-| `table` | `insert remove sort` |
+| `table` | `insert remove sort concat pack unpack` |
 | `coroutine` | `create resume yield status wrap isyieldable running` |
 
-Everything else is absent on purpose: no `io`, `os`, `debug`, `load`, `require`, `select`, `next`, `xpcall`, `table.concat`, `collectgarbage`. `print` appends lines to a buffer the host drains with `Vm::take_output`. Patterns are full Lua 5.4 patterns, including `%b`, `%f` and back-references, with a recursion limit and fuel charging. `string.format` is rendered in Rust, independent of libc. `table.sort` is a stable merge sort that never panics on an inconsistent comparator.
+Everything else is absent on purpose: no `io`, `os`, `debug`, `load`, `require`, `next`, `xpcall`, `collectgarbage`. `print` appends lines to a buffer the host drains with `Vm::take_output`. Patterns are full Lua 5.4 patterns, including `%b`, `%f` and back-references, with a recursion limit and fuel charging. `string.format` is rendered in Rust, independent of libc. `table.sort` is a stable merge sort that never panics on an inconsistent comparator.
 
 **Dialect.** Lua 5.4 syntax and semantics, except:
-- Removed: varargs, `//`, bitwise operators, `goto`, local attributes, hex floats, `\u{}` escapes, string-number coercion.
+- Removed: `//`, bitwise operators, `goto`, local attributes, hex floats, `\u{}` escapes, string-number coercion.
 - Integers are 48-bit. Floats print every digit and never an exponent: `1e20` prints `100000000000000000000.0`, `0/0` prints `NaN`.
 - `math.random` is xorshift64 (13, 7, 17), seeded 12345, with the spec's exact formulas, so streams reproduce.
 - Tables, functions and threads print as `table: 0x<slot>`; natives as `function: native#<n>`.
+- Reversed [K] absences: varargs (`...`, `select`, `table.pack`, `table.unpack`) and `table.concat` behave as in Lua 5.4. The main chunk is a vararg function; `lantern script.lua a b` passes `a`, `b` as `...`.
 - Kept exceptions to Lua 5.4: any primary expression may take suffixes (`"x":upper()`), only LF counts as a line break, and `coroutine.running()` returns `nil, true` on the main thread.
 
 **Host API** (`crates/lantern/src/lib.rs` re-exports `lantern-vm`): `Vm::new(limits, host_state)`, `open_stdlib`, `exec`, `load`, `call`, `resume`, `register` and `native_closure` for natives, `get_global`/`set_global`, table and string helpers, `pin`, `collect`, `gc_counts`, `memory_used`, `memory_peak`, `refuel`, `fuel_left`, RNG state get/set. Errors carry a kind (`Runtime`, `Syntax`, `Fuel`, `StackOverflow`, `Memory`), the script's error value and a rendered `chunk:line: message`.
 
 **Tests.** `cargo test` runs unit tests in each crate, `crates/lantern/tests/host.rs` (limits, fuel, GC, determinism, natives, host yields) and `crates/lantern/tests/conformance.rs`, which runs every `tests/lua/*.lua` script. Scripts check themselves with `assert` and end by printing `<name> ok`. Scripts not starting with `-- lantern-only` must also pass under the reference `lua5.4` when it is installed.
 
-**Benchmarks.** `cargo run --release -p lantern-bench -- [--lua] [--check] [--save] [names]` runs the 14 workloads in `bench/workloads` in fresh VMs, 7 times each, and prints the fastest run time, compile time and peak VM memory; `--lua` adds `lua5.4` for comparison. `--check` fails if any workload's output changed, its time exceeds the baseline by 15% plus 0.5 ms, or its peak memory by 10%. `--save` rewrites `bench/baseline.lua`.
+**Benchmarks.** `cargo run --release -p lantern-bench -- [--lua] [--check] [--save] [names]` runs the 15 workloads in `bench/workloads` in fresh VMs, 7 times each, and prints the fastest run time, compile time and peak VM memory; `--lua` adds `lua5.4` for comparison. `--check` fails if any workload's output changed, its time exceeds the baseline by 15% plus 0.5 ms, or its peak memory by 10%. `--save` rewrites `bench/baseline.lua`; with names, only those entries.

@@ -83,6 +83,8 @@ pub enum ExprKind {
     Function(Rc<FuncBody>),
     /// A parenthesised expression: truncates multiple results to one.
     Paren(Box<Expr>),
+    /// `...`: the extra arguments of the enclosing vararg function.
+    VarArg,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +97,8 @@ pub enum TableField {
 #[derive(Debug)]
 pub struct FuncBody {
     pub params: Vec<Name>,
+    /// Whether the parameter list ends in `...`.
+    pub vararg: bool,
     pub body: Block,
     pub span: Span,
     /// The name the function was declared with, for diagnostics.
@@ -103,6 +107,6 @@ pub struct FuncBody {
 
 impl Expr {
     pub fn is_multi(&self) -> bool {
-        matches!(self.kind, ExprKind::Call(..) | ExprKind::Method(..))
+        matches!(self.kind, ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::VarArg)
     }
 }

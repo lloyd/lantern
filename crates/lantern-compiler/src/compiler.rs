@@ -42,7 +42,8 @@ enum Desc {
     /// Instruction at pc whose A operand is still to be chosen.
     Reloc(usize),
     NonReloc(u8),
-    /// Call instruction at pc; its result count is still to be chosen.
+    /// Call or VarArg instruction at pc; its result count is still to be
+    /// chosen. Both keep the count in C (count + 1, 0 = all) and results at A.
     Call(usize),
 }
 
@@ -78,6 +79,7 @@ struct FuncState {
     protos: Vec<Rc<Proto>>,
     upvals: Vec<UpvalDesc>,
     nparams: u8,
+    vararg: bool,
     max_stack: usize,
     actvars: Vec<LocalVar>,
     locals: Vec<LocalInfo>,
@@ -97,6 +99,7 @@ impl FuncState {
             protos: Vec::new(),
             upvals: Vec::new(),
             nparams: 0,
+            vararg: false,
             max_stack: 2,
             actvars: Vec::new(),
             locals: Vec::new(),
@@ -117,6 +120,7 @@ pub struct Compiler {
 /// Compiles a parsed chunk. `chunk` names the source in error positions.
 pub fn compile(block: &Block, chunk: &str) -> CResult<Rc<Proto>> {
     let mut c = Compiler { funcs: vec![FuncState::new(None, 0)], chunk: Rc::from(chunk), line: 1 };
+    c.fs().vararg = true;
     c.open_block(false);
     c.block_stats(block)?;
     c.close_block()?;
@@ -197,6 +201,7 @@ impl Compiler {
             protos: fs.protos,
             upvals: fs.upvals,
             nparams: fs.nparams,
+            is_vararg: fs.vararg,
             max_stack: fs.max_stack.min(255) as u8,
             chunk: self.chunk.clone(),
             name: fs.name,
@@ -913,6 +918,7 @@ impl Compiler {
         }
         let np = f.params.len();
         self.fs().nparams = np as u8;
+        self.fs().vararg = f.vararg;
         self.reserve(np)?;
         self.block_stats(&f.body)?;
         self.close_block()?;
@@ -950,6 +956,11 @@ impl Compiler {
             ExprKind::Float(f) => Desc::Float(*f),
             ExprKind::Str(s) => Desc::Str(self.str_const(s)?),
             ExprKind::Name(n) => self.resolve(n)?,
+            ExprKind::VarArg => {
+                let r = self.fs().free_reg;
+                self.reserve(1)?;
+                Desc::Call(self.emit(abc(Op::VarArg, r, 0, 2)))
+            }
             ExprKind::Paren(inner) => {
                 let d = self.expr(inner)?;
                 match d {

@@ -3,10 +3,15 @@
 
 use crate::error::Error;
 use crate::value::Value;
-use crate::vm::{Args, NativeFn, Vm};
+use crate::fmt::fmt_number;
+use crate::vm::{Args, NativeFn, Vm, MAX_STR_LEN};
+
+/// Most values `table.unpack` returns: each lands on the value stack.
+const MAX_UNPACK: u64 = 1_000_000;
 
 pub(super) fn open<H>(vm: &mut Vm<H>) {
-    let funcs: &[(&str, NativeFn<H>)] = &[("insert", insert), ("remove", remove), ("sort", sort)];
+    let funcs: &[(&str, NativeFn<H>)] =
+        &[("insert", insert), ("remove", remove), ("sort", sort), ("concat", concat), ("pack", pack), ("unpack", unpack)];
     vm.lib_table("table", funcs);
 }
 
@@ -227,4 +232,71 @@ mod tests {
         .unwrap();
         assert_eq!(v.len(), 200);
     }
+}
+
+fn concat<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
+    let t = vm.check_table(&a, 0)?;
+    let sep = if vm.arg(&a, 1).is_nil() { None } else { Some(vm.check_str(&a, 1)?) };
+    let i = vm.opt_int(&a, 2, 1)?;
+    let j = if vm.arg(&a, 3).is_nil() { length(vm, t)? } else { vm.check_int(&a, 3)? };
+    let mut out = Vec::new();
+    let mut k = i;
+    while k <= j {
+        let v = geti(vm, t, k)?;
+        if v.is_str() {
+            out.extend_from_slice(vm.str_bytes(v).unwrap());
+        } else if v.is_number() {
+            fmt_number(v, &mut out);
+        } else {
+            return Err(vm.error_msg(&format!("invalid value ({}) at index {k} in table for 'concat'", v.type_name())));
+        }
+        if k < j {
+            if let Some(sv) = sep {
+                out.extend_from_slice(vm.str_bytes(sv).unwrap());
+            }
+        }
+        // One fuel per element plus one per 64 bytes, and the buffer may not
+        // outgrow the string or memory limits while it is still private.
+        vm.charge(1 + out.len() as u64 / 64)?;
+        if out.len() > MAX_STR_LEN {
+            return Err(vm.error_msg("resulting string too large"));
+        }
+        let max = vm.limits.max_memory;
+        if max != 0 && vm.memory_used() + out.capacity() > max {
+            return Err(vm.memory_error());
+        }
+        k += 1;
+    }
+    let r = vm.new_str(&out)?;
+    vm.ret1(r)
+}
+
+fn pack<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
+    vm.charge(a.n as u64)?;
+    let t = vm.new_table_with(a.n, 1);
+    for i in 0..a.n {
+        let v = vm.arg(&a, i);
+        seti(vm, t, i as i64 + 1, v)?;
+    }
+    vm.raw_set_str(t, "n", Value::int(a.n as i64))?;
+    vm.ret1(t)
+}
+
+fn unpack<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
+    let t = vm.check_table(&a, 0)?;
+    let i = vm.opt_int(&a, 1, 1)?;
+    let j = if vm.arg(&a, 2).is_nil() { length(vm, t)? } else { vm.check_int(&a, 2)? };
+    if i > j {
+        return Ok(());
+    }
+    let n = (j as i128 - i as i128 + 1) as u128;
+    if n >= MAX_UNPACK as u128 {
+        return Err(vm.error_msg("too many results to unpack"));
+    }
+    vm.charge(n as u64)?;
+    for k in i..=j {
+        let v = geti(vm, t, k)?;
+        vm.ret(v);
+    }
+    Ok(())
 }

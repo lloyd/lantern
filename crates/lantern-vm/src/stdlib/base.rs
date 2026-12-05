@@ -18,6 +18,7 @@ pub(super) fn open<H>(vm: &mut Vm<H>) {
         ("rawget", rawget),
         ("rawset", rawset),
         ("rawequal", rawequal),
+        ("select", select),
     ];
     for (n, f) in funcs {
         vm.register(n, *f);
@@ -226,6 +227,29 @@ fn ipairs_iter<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
         vm.ret(Value::NIL);
     } else {
         vm.ret(Value::int(i));
+        vm.ret(v);
+    }
+    Ok(())
+}
+
+fn select<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
+    let n = vm.arg(&a, 0);
+    if vm.str_bytes(n) == Some(b"#") {
+        return vm.ret1(Value::int(a.n as i64 - 1));
+    }
+    let top = a.n as i64;
+    let mut i = vm.check_int(&a, 0)?;
+    if i < 0 {
+        i += top;
+    } else if i > top {
+        i = top;
+    }
+    if i < 1 {
+        return Err(vm.arg_err(&a, 1, "index out of range"));
+    }
+    vm.charge((top - i) as u64)?;
+    for k in i as usize..a.n {
+        let v = vm.arg(&a, k);
         vm.ret(v);
     }
     Ok(())

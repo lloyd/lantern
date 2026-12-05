@@ -14,6 +14,8 @@ pub struct Parser<'a> {
     ahead: Option<(Tok, Span)>,
     prev_end: u32,
     depth: u32,
+    /// Whether the function being parsed accepts `...`.
+    vararg: bool,
 }
 
 type PResult<T> = Result<T, SyntaxError>;
@@ -42,7 +44,7 @@ fn binop(t: &Tok) -> Option<(BinOp, u8, u8)> {
 }
 
 pub fn parse(src: &[u8]) -> PResult<Block> {
-    let mut p = Parser { lx: Lexer::new(src), tok: Tok::Eof, span: Span::default(), ahead: None, prev_end: 0, depth: 0 };
+    let mut p = Parser { lx: Lexer::new(src), tok: Tok::Eof, span: Span::default(), ahead: None, prev_end: 0, depth: 0, vararg: true };
     p.advance()?;
     let block = p.block()?;
     if p.tok != Tok::Eof {
@@ -326,13 +328,16 @@ impl<'a> Parser<'a> {
         let line = self.span.line;
         self.expect(Tok::LParen, "'('")?;
         let mut params = Vec::new();
+        let mut vararg = false;
         if method {
             params.push(b"self".to_vec());
         }
         if self.tok != Tok::RParen {
             loop {
                 if self.tok == Tok::DotDotDot {
-                    return Err(SyntaxError { message: "varargs are not supported".into(), span: self.span });
+                    self.advance()?;
+                    vararg = true;
+                    break;
                 }
                 params.push(self.name()?);
                 if self.tok != Tok::Comma {
@@ -342,9 +347,12 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Tok::RParen, "')'")?;
-        let body = self.block()?;
+        let outer = std::mem::replace(&mut self.vararg, vararg);
+        let body = self.block();
+        self.vararg = outer;
+        let body = body?;
         self.expect_match(Tok::End, "'end'", "function", line)?;
-        Ok(Rc::new(FuncBody { params, body, span: self.since(start), name }))
+        Ok(Rc::new(FuncBody { params, vararg, body, span: self.since(start), name }))
     }
 
     fn explist(&mut self) -> PResult<Vec<Expr>> {
@@ -414,7 +422,10 @@ impl<'a> Parser<'a> {
                 return Ok(Expr { kind: ExprKind::Function(f), span: self.since(start) });
             }
             Tok::DotDotDot => {
-                return Err(SyntaxError { message: "varargs are not supported".into(), span: self.span });
+                if !self.vararg {
+                    return Err(SyntaxError { message: "cannot use '...' outside a vararg function".into(), span: self.span });
+                }
+                ExprKind::VarArg
             }
             _ => return Err(SyntaxError { message: format!("unexpected {}", self.tok), span: self.span }),
         };
@@ -542,8 +553,9 @@ mod tests {
 
     #[test]
     fn rejects_removed_and_invalid_syntax() {
-        assert_eq!(err("function f(...) end"), "varargs are not supported");
-        assert_eq!(err("x = ..."), "varargs are not supported");
+        assert_eq!(err("function f(a) return ... end"), "cannot use '...' outside a vararg function");
+        assert_eq!(err("function f(..., a) end"), "expected ')', got ','");
+        assert!(parse(b"local a, b = ...; function f(x, ...) return function(...) return ... end end").is_ok());
         assert_eq!(err("local x <const> = 1"), "local attributes are not supported");
         assert_eq!(err("x = 1 // 2"), "unexpected '/'");
         assert_eq!(err("x = 1 & 2"), "unexpected character '&'");

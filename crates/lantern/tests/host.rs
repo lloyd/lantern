@@ -119,11 +119,25 @@ fn errors_render_with_position() {
 
 #[test]
 fn removed_syntax_is_rejected() {
-    for src in ["local function f(...) end", "return 7 // 2", "return 1 & 2", "goto x", "local x <const> = 1", "return 0x1p4"] {
+    for src in ["return 7 // 2", "return 1 & 2", "goto x", "local x <const> = 1", "return 0x1p4"] {
         let e = err(src);
         assert_eq!(e.kind(), ErrorKind::Syntax, "{src}: {e}");
     }
     assert!(err("break").message().contains("break outside a loop"));
+    assert!(err("local function f() return ... end").message().contains("cannot use '...' outside a vararg function"));
+}
+
+#[test]
+fn vararg_work_is_bounded() {
+    let mut vm = vm_with(Limits { fuel: 100_000, ..Limits::default() });
+    let e = vm.exec(b"local t = {} for i = 1, 50000 do t[i] = i end local function f(...) return select('#', ...) end return f(table.unpack(t))", None).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Fuel, "{e}");
+    let mut vm = vm_with(Limits { max_memory: 4 << 20, ..Limits::default() });
+    let e = vm.exec(b"local t = {} for i = 1, 100 do t[i] = string.rep('x', 100000) end return table.concat(t)", None).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Memory, "{e}");
+    let mut vm = vm_with(Limits::default());
+    let e = vm.exec(b"return table.unpack({}, 1, 2000000)", None).unwrap_err();
+    assert!(e.message().contains("too many results to unpack"), "{e}");
 }
 
 #[test]

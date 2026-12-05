@@ -29,11 +29,9 @@ eq(ok, false)
 eq("1" == 1, false)
 
 -- the sandbox surface: these are absent
-local absent = { select, next, unpack, rawlen, xpcall, load, loadstring, dofile, require,
+local absent = { next, unpack, rawlen, xpcall, load, loadstring, dofile, require,
   collectgarbage, io, os, debug, utf8, package, _G, _VERSION }
 eq(#absent, 0)
-eq(table.concat, nil)
-eq(table.unpack, nil)
 eq(math.tointeger, nil)
 eq(math.type, nil)
 eq(coroutine.close, nil)
