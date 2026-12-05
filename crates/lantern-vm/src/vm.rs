@@ -1,6 +1,7 @@
 use crate::error::{Error, ErrorKind};
 use crate::fmt::fmt_number;
 use crate::heap::*;
+use crate::ints::{Ints, Num};
 use crate::strings::Interner;
 use crate::table::{KeyError, Table};
 use crate::value::*;
@@ -135,6 +136,7 @@ impl Arith {
 /// A Lantern virtual machine. Self-contained: no global state; many may coexist.
 /// `H` is the host state every native can reach through `host()` / `host_mut()`.
 pub struct Vm<H = ()> {
+    pub(crate) ints: Ints,
     pub(crate) stack: Vec<Value>,
     pub(crate) frames: Vec<Frame>,
     pub(crate) open: Vec<*mut Upval>,
@@ -209,6 +211,7 @@ impl<H> Vm<H> {
             fmt_buf: Vec::new(),
             fmt_out: Vec::new(),
             max_frames: usize::MAX,
+            ints: Ints::default(),
             rng: 12345,
             output: Vec::new(),
             host,
@@ -274,6 +277,47 @@ impl<H> Vm<H> {
         e
     }
 
+    // ---- numbers ----
+
+    /// An integer value; any i64.
+    #[inline]
+    pub fn int(&mut self, i: i64) -> Value {
+        self.ints.int(i)
+    }
+
+    /// An integer value, checking the memory limit if it had to be added to
+    /// the big-integer table.
+    #[cold]
+    pub(crate) fn int_checked(&mut self, i: i64) -> Result<Value, Error> {
+        let before = self.ints.vals.len();
+        let v = self.ints.int(i);
+        if self.ints.vals.len() != before && self.limits.max_memory != 0 {
+            self.check_memory()?;
+        }
+        Ok(v)
+    }
+
+    /// The integer a value holds: an integer, or a float with an exact
+    /// integer value in the i64 range.
+    pub fn to_int(&self, v: Value) -> Option<i64> {
+        self.ints.to_int(v)
+    }
+
+    /// Any number as a float.
+    pub fn to_number(&self, v: Value) -> Option<f64> {
+        self.ints.to_f64(v)
+    }
+
+    /// A number as integer or float.
+    pub fn number(&self, v: Value) -> Option<Num> {
+        self.ints.num(v)
+    }
+
+    /// Raw equality: numbers by value across subtypes, everything else by identity.
+    pub fn raw_equal(&self, a: Value, b: Value) -> bool {
+        self.ints.raw_eq(a, b)
+    }
+
     // ---- strings ----
 
     /// Interns bytes; checks the memory limit when the string is new.
@@ -336,11 +380,15 @@ impl<H> Vm<H> {
     }
 
     pub fn raw_get(&self, t: Value, k: Value) -> Value {
-        self.table(t).get(k)
+        match self.ints.lookup_norm(k) {
+            Some(k) => self.table(t).get(k),
+            None => Value::NIL,
+        }
     }
 
     /// Raw set; errors on nil or NaN keys and on the memory limit.
     pub fn raw_set(&mut self, t: Value, k: Value, v: Value) -> Result<(), Error> {
+        let k = self.ints.key_norm(k);
         match self.table_mut(t).set(k, v) {
             Ok(false) => Ok(()),
             Ok(true) => self.table_grew(t),
@@ -371,7 +419,8 @@ impl<H> Vm<H> {
 
     /// Next entry in deterministic iteration order; Err if `k` is not in the table.
     pub fn next(&mut self, t: Value, k: Value) -> Result<Option<(Value, Value)>, Error> {
-        match self.table_mut(t).next(k) {
+        let k = self.ints.key_norm(k);
+        match self.heap.tables.items[t.as_index() as usize].next(k, &self.ints.vals) {
             Ok(r) => Ok(r),
             Err(()) => Err(self.error_msg("invalid key to 'next'")),
         }
@@ -412,7 +461,7 @@ impl<H> Vm<H> {
     /// Names of every global, in iteration order.
     pub fn global_names(&mut self) -> Vec<String> {
         let g = self.globals();
-        self.table_mut(g).entries().into_iter().filter_map(|(k, _)| self.str_lossy(k)).collect()
+        self.heap.tables.items[g.as_index() as usize].entries(&self.ints.vals).into_iter().filter_map(|(k, _)| self.str_lossy(k)).collect()
     }
 
     /// The table whose `__index` serves method calls on strings.
@@ -590,7 +639,7 @@ impl<H> Vm<H> {
             .consts
             .iter()
             .map(|c| match c {
-                Const::Int(i) => Value::int(*i),
+                Const::Int(i) => self.ints.int(*i),
                 Const::Float(f) => Value::float(*f),
                 Const::Str(s) => Value::str(self.strings.intern(s).0),
             })
@@ -672,6 +721,7 @@ impl<H> Vm<H> {
             + self.strings.byte_size()
             + self.strings.count() * 16
             + self.stack.capacity() * 8
+            + self.ints.byte_size()
             + self.closure_bytes
             + self.heap.closures.live * std::mem::size_of::<Closure>()
             + self.heap.upvals.len() * std::mem::size_of::<Upval>()
@@ -723,7 +773,7 @@ impl<H> Vm<H> {
     /// The display form of a value, ignoring `__tostring`.
     pub fn display(&self, v: Value, out: &mut Vec<u8>) {
         use std::io::Write;
-        if fmt_number(v, out) {
+        if fmt_number(v, &self.ints, out) {
             return;
         }
         match v.kind() {
@@ -882,8 +932,14 @@ impl<H> Vm<H> {
         self.top = func + 1 + nargs;
         let start = self.ret_buf.len();
         let saved = std::mem::replace(&mut self.by_native, by_native);
-        let r = fp(self, Args { base: func + 1, n: nargs, callee: f });
+        let nints = self.ints.vals.len();
+        let mut r = fp(self, Args { base: func + 1, n: nargs, callee: f });
         self.by_native = saved;
+        // Natives make integers with the infallible `int`; account for any
+        // new big ones here.
+        if r.is_ok() && self.ints.vals.len() != nints && self.limits.max_memory != 0 {
+            r = self.check_memory();
+        }
         let n = self.ret_buf.len() - start;
         match r {
             Ok(()) => {
@@ -1095,10 +1151,12 @@ impl<H> Vm<H> {
     /// `obj[key]` with `__index`. `desc` names the object for error messages.
     pub(crate) fn index_meta(&mut self, obj: Value, key: Value, reg: Option<usize>) -> Result<Value, Error> {
         let mut o = obj;
+        // The raw lookups use the normalised key; metamethods see the original.
+        let nk = self.ints.lookup_norm(key).unwrap_or(Value::NIL);
         for _ in 0..MAX_META_CHAIN {
             if o.is_table() {
                 let t = self.table(o);
-                let v = t.get(key);
+                let v = if nk.is_nil() { Value::NIL } else { t.get(nk) };
                 if !v.is_nil() {
                     return Ok(v);
                 }
@@ -1114,7 +1172,7 @@ impl<H> Vm<H> {
             } else if o.is_str() && self.string_meta.is_table() {
                 let h = self.mt_get(self.string_meta, Mm::Index);
                 if h.is_table() {
-                    return Ok(self.table(h).get(key));
+                    return Ok(if nk.is_nil() { Value::NIL } else { self.table(h).get(nk) });
                 }
                 if h.is_nil() {
                     break;
@@ -1143,6 +1201,7 @@ impl<H> Vm<H> {
     /// `obj[key] = val` with `__newindex`.
     pub(crate) fn newindex_meta(&mut self, obj: Value, key: Value, val: Value, reg: Option<usize>) -> Result<(), Error> {
         let mut o = obj;
+        let nk = self.ints.key_norm(key);
         for _ in 0..MAX_META_CHAIN {
             if !o.is_table() {
                 let desc = if o == obj { reg.and_then(|r| self.describe_reg(r)) } else { None };
@@ -1153,9 +1212,9 @@ impl<H> Vm<H> {
                 return Err(self.rt_error(&msg));
             }
             let t = self.table(o);
-            let h = if t.meta.is_nil() || !t.get(key).is_nil() { Value::NIL } else { self.mt_get(t.meta, Mm::NewIndex) };
+            let h = if t.meta.is_nil() || !t.get(nk).is_nil() { Value::NIL } else { self.mt_get(t.meta, Mm::NewIndex) };
             if h.is_nil() {
-                return match self.table_mut(o).set(key, val) {
+                return match self.table_mut(o).set(nk, val) {
                     Ok(false) => Ok(()),
                     Ok(true) => self.table_grew(o),
                     Err(KeyError::Nil) => Err(self.rt_error("index is nil")),
@@ -1180,24 +1239,25 @@ impl<H> Vm<H> {
     /// Arithmetic on numbers; None if either operand is not a number.
     #[inline]
     pub(crate) fn arith_num(&mut self, op: Arith, a: Value, b: Value) -> Option<Result<Value, Error>> {
-        if a.is_int() && b.is_int() {
-            let (x, y) = (a.as_int(), b.as_int());
+        let (na, nb) = (self.ints.num(a)?, self.ints.num(b)?);
+        if let (Num::Int(x), Num::Int(y)) = (na, nb) {
             return Some(Ok(match op {
-                Arith::Add => Value::int(x.wrapping_add(y)),
-                Arith::Sub => Value::int(x.wrapping_sub(y)),
-                Arith::Mul => Value::int(x.wrapping_mul(y)),
+                Arith::Add => return Some(self.int_checked(x.wrapping_add(y))),
+                Arith::Sub => return Some(self.int_checked(x.wrapping_sub(y))),
+                Arith::Mul => return Some(self.int_checked(x.wrapping_mul(y))),
                 Arith::Div => Value::float(x as f64 / y as f64),
                 Arith::Mod => {
                     if y == 0 {
                         return Some(Err(self.rt_error("attempt to perform 'n%0'")));
                     }
-                    let r = x % y;
-                    Value::int(if r != 0 && (r ^ y) < 0 { r + y } else { r })
+                    // wrapping_rem: MIN % -1 is 0, not an overflow.
+                    let r = x.wrapping_rem(y);
+                    return Some(self.int_checked(if r != 0 && (r ^ y) < 0 { r + y } else { r }));
                 }
                 Arith::Pow => Value::float((x as f64).powf(y as f64)),
             }));
         }
-        let (x, y) = (a.to_f64()?, b.to_f64()?);
+        let (x, y) = (na.to_f64(), nb.to_f64());
         Some(Ok(Value::float(match op {
             Arith::Add => x + y,
             Arith::Sub => x - y,
@@ -1235,8 +1295,8 @@ impl<H> Vm<H> {
     }
 
     pub(crate) fn unm_meta(&mut self, a: Value, reg: Option<usize>) -> Result<Value, Error> {
-        if a.is_int() {
-            return Ok(Value::int(a.as_int().wrapping_neg()));
+        if let Some(i) = self.ints.get(a) {
+            return self.int_checked(i.wrapping_neg());
         }
         if a.is_float() {
             return Ok(Value::float(-a.as_float()));
@@ -1276,7 +1336,7 @@ impl<H> Vm<H> {
     }
 
     pub fn equals(&mut self, a: Value, b: Value) -> Result<bool, Error> {
-        if a.raw_eq(b) {
+        if self.ints.raw_eq(a, b) {
             return Ok(true);
         }
         if !(a.is_table() && b.is_table()) {
@@ -1302,11 +1362,8 @@ impl<H> Vm<H> {
     }
 
     pub fn less_than(&mut self, a: Value, b: Value) -> Result<bool, Error> {
-        if let (Some(x), Some(y)) = (a.to_f64(), b.to_f64()) {
-            if a.is_int() && b.is_int() {
-                return Ok(a.as_int() < b.as_int());
-            }
-            return Ok(x < y);
+        if a.is_number() && b.is_number() {
+            return Ok(self.ints.cmp(a, b) == Some(std::cmp::Ordering::Less));
         }
         if a.is_str() && b.is_str() {
             return Ok(self.strings.get(a.as_index()) < self.strings.get(b.as_index()));
@@ -1322,11 +1379,8 @@ impl<H> Vm<H> {
     }
 
     pub fn less_equal(&mut self, a: Value, b: Value) -> Result<bool, Error> {
-        if let (Some(x), Some(y)) = (a.to_f64(), b.to_f64()) {
-            if a.is_int() && b.is_int() {
-                return Ok(a.as_int() <= b.as_int());
-            }
-            return Ok(x <= y);
+        if a.is_number() && b.is_number() {
+            return Ok(self.ints.cmp(a, b).is_some_and(|o| o.is_le()));
         }
         if a.is_str() && b.is_str() {
             return Ok(self.strings.get(a.as_index()) <= self.strings.get(b.as_index()));
@@ -1359,7 +1413,7 @@ impl<H> Vm<H> {
                     if v.is_str() {
                         buf.extend_from_slice(self.strings.get(v.as_index()));
                     } else {
-                        fmt_number(v, &mut buf);
+                        fmt_number(v, &self.ints, &mut buf);
                     }
                 }
                 let r = self.new_str(&buf);

@@ -3,15 +3,9 @@ local function eq(a, b, msg)
   if a ~= b then error((msg or "eq") .. ": expected " .. tostring(b) .. ", got " .. tostring(a), 2) end
 end
 
--- integers are 48-bit and wrap
-local max = 140737488355327
-eq(max + 1, -140737488355328)
-eq(-max - 1 - 1, max)
-eq(max * 2, -2)
-eq(math.abs(-max - 1), -max - 1)
-eq(0x7fffffffffff, max)
-eq(0xffffffffffff, -1)
+-- integers are 64-bit as in Lua 5.4; floats still print every digit
 eq(tostring(2 ^ 53), "9007199254740992.0")
+eq(tostring(2 ^ 63), "9223372036854775808.0")
 
 -- floats print every digit and never use an exponent
 eq(tostring(1e20), "100000000000000000000.0")

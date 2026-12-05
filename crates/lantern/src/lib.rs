@@ -5,7 +5,7 @@
 //! let mut vm = lantern::Vm::new_default();
 //! vm.open_stdlib();
 //! let r = vm.exec(b"return 6 * 7", None).unwrap();
-//! assert_eq!(r[0].as_int(), 42);
+//! assert_eq!(vm.to_int(r[0]), Some(42));
 //! ```
 
 pub use lantern_compiler::{compile, disasm::disassemble, CompileError, Proto};

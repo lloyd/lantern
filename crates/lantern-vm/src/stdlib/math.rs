@@ -1,7 +1,8 @@
 //! `math`. Random numbers are a deterministic xorshift stream owned by the VM.
 
 use crate::error::Error;
-use crate::value::{float_to_int, Value};
+use crate::ints::float_to_int;
+use crate::value::Value;
 use crate::vm::{Args, NativeFn, Vm};
 
 pub(super) fn open<H>(vm: &mut Vm<H>) {
@@ -26,6 +27,9 @@ pub(super) fn open<H>(vm: &mut Vm<H>) {
     let t = vm.lib_table("math", funcs);
     let _ = vm.raw_set_str(t, "pi", Value::float(std::f64::consts::PI));
     let _ = vm.raw_set_str(t, "huge", Value::float(f64::INFINITY));
+    let (lo, hi) = (vm.int(i64::MIN), vm.int(i64::MAX));
+    let _ = vm.raw_set_str(t, "mininteger", lo);
+    let _ = vm.raw_set_str(t, "maxinteger", hi);
 }
 
 fn float1<H>(vm: &mut Vm<H>, a: Args, f: fn(f64) -> f64) -> Result<(), Error> {
@@ -71,43 +75,38 @@ fn log<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
 
 fn abs<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let v = vm.check_number(&a, 0)?;
-    let r = if v.is_int() { Value::int(v.as_int().wrapping_abs()) } else { Value::float(v.as_float().abs()) };
+    let r = match vm.ints.get(v) {
+        Some(i) => vm.int(i.wrapping_abs()),
+        None => Value::float(v.as_float().abs()),
+    };
     vm.ret1(r)
 }
 
 /// An integer when the result fits, else the float itself.
-fn int_or_float(f: f64) -> Value {
+fn int_or_float<H>(vm: &mut Vm<H>, f: f64) -> Value {
     match float_to_int(f) {
-        Some(i) => Value::int(i),
+        Some(i) => vm.int(i),
         None => Value::float(f),
     }
 }
 
 fn floor<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let v = vm.check_number(&a, 0)?;
-    let r = if v.is_int() { v } else { int_or_float(v.as_float().floor()) };
+    let r = if v.is_integer() { v } else { int_or_float(vm, v.as_float().floor()) };
     vm.ret1(r)
 }
 
 fn ceil<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let v = vm.check_number(&a, 0)?;
-    let r = if v.is_int() { v } else { int_or_float(v.as_float().ceil()) };
+    let r = if v.is_integer() { v } else { int_or_float(vm, v.as_float().ceil()) };
     vm.ret1(r)
-}
-
-fn num_lt(a: Value, b: Value) -> bool {
-    if a.is_int() && b.is_int() {
-        a.as_int() < b.as_int()
-    } else {
-        a.to_f64().unwrap() < b.to_f64().unwrap()
-    }
 }
 
 fn min<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let mut best = vm.check_number(&a, 0)?;
     for i in 1..a.n {
         let v = vm.check_number(&a, i)?;
-        if num_lt(v, best) {
+        if vm.ints.cmp(v, best) == Some(std::cmp::Ordering::Less) {
             best = v;
         }
     }
@@ -118,7 +117,7 @@ fn max<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let mut best = vm.check_number(&a, 0)?;
     for i in 1..a.n {
         let v = vm.check_number(&a, i)?;
-        if num_lt(best, v) {
+        if vm.ints.cmp(best, v) == Some(std::cmp::Ordering::Less) {
             best = v;
         }
     }
@@ -146,6 +145,9 @@ fn random<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
         return Err(vm.arg_err(&a, i, "interval is empty"));
     }
     let r = vm.rng_next();
-    let span = (hi - lo) as u64 + 1;
-    vm.ret1(Value::int(lo.wrapping_add((r % span) as i64)))
+    // The span of the full i64 range wraps to 0: every r is in range then.
+    let span = (hi as u64).wrapping_sub(lo as u64).wrapping_add(1);
+    let off = if span == 0 { r } else { r % span };
+    let v = vm.int(lo.wrapping_add(off as i64));
+    vm.ret1(v)
 }

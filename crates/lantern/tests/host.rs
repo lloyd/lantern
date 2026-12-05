@@ -21,7 +21,7 @@ fn returns_values() {
     let mut vm = vm_with(Limits::default());
     let r = vm.exec(b"return 1, 2.5, 'x', nil, true", None).unwrap();
     assert_eq!(r.len(), 5);
-    assert_eq!(r[0].as_int(), 1);
+    assert_eq!(vm.to_int(r[0]), Some(1));
     assert_eq!(r[1].as_float(), 2.5);
     assert_eq!(vm.str_lossy(r[2]).unwrap(), "x");
     assert!(r[3].is_nil());
@@ -41,7 +41,8 @@ fn fuel_stops_infinite_loops() {
     // Refuel restores exactly the budget and the VM is usable afterwards.
     vm.refuel();
     assert_eq!(vm.fuel_left(), Some(10_000));
-    assert_eq!(vm.exec(b"return 1 + 1", None).unwrap()[0].as_int(), 2);
+    let r = vm.exec(b"return 1 + 1", None).unwrap();
+    assert_eq!(vm.to_int(r[0]), Some(2));
 }
 
 #[test]
@@ -78,8 +79,9 @@ fn call_depth_is_limited() {
     let e = err("local function f(n) return 1 + f(n + 1) end return f(1)");
     assert_eq!(e.kind(), ErrorKind::StackOverflow);
     assert!(e.message().contains("stack overflow"));
-    let r = run("local function f(n) if n == 0 then return 0 end return 1 + f(n - 1) end return f(200)").unwrap();
-    assert_eq!(r[0].as_int(), 200);
+    let mut vm = vm_with(Limits::default());
+    let r = vm.exec(b"local function f(n) if n == 0 then return 0 end return 1 + f(n - 1) end return f(200)", None).unwrap();
+    assert_eq!(vm.to_int(r[0]), Some(200));
     // Metamethod recursion goes through native re-entry and is bounded too.
     let e = err("local t = setmetatable({}, {}) getmetatable(t).__index = function(s, k) return s[k] end return t.x");
     assert_eq!(e.kind(), ErrorKind::StackOverflow);
@@ -158,18 +160,24 @@ fn natives_and_host_state() {
         vm.host_mut().calls += 1;
         let x = vm.check_int(&a, 0)?;
         let y = vm.check_int(&a, 1)?;
-        vm.ret1(Value::int(x + y))
+        let r = vm.int(x.wrapping_add(y));
+        vm.ret1(r)
     }
     let mut vm = Vm::new(Limits::default(), Host { calls: 0 });
     vm.open_stdlib();
     vm.register("add", add);
     let r = vm.exec(b"return add(2, 3) + add(1, 1)", None).unwrap();
-    assert_eq!(r[0].as_int(), 7);
+    assert_eq!(vm.to_int(r[0]), Some(7));
     assert_eq!(vm.host().calls, 2);
     let e = vm.exec(b"return add('x', 1)", Some("t")).unwrap_err();
     assert_eq!(e.message(), "t:1: bad argument #1 to 'add' (number expected, got string)");
     let f = vm.get_global("add");
-    assert_eq!(vm.call(f, &[Value::int(40), Value::int(2)]).unwrap()[0].as_int(), 42);
+    let args = [vm.int(40), vm.int(2)];
+    let r = vm.call(f, &args).unwrap();
+    assert_eq!(vm.to_int(r[0]), Some(42));
+    let args = [vm.int(i64::MAX), vm.int(1)];
+    let r = vm.call(f, &args).unwrap();
+    assert_eq!(vm.to_int(r[0]), Some(i64::MIN));
 }
 
 #[test]
@@ -194,7 +202,8 @@ fn host_requested_yield() {
     // On the main thread the request is refused with an error, not a wedge.
     let e = vm.exec(b"return fetch('z')", Some("t")).unwrap_err();
     assert!(e.message().contains("outside a coroutine"), "{e}");
-    assert_eq!(vm.exec(b"return 5", None).unwrap()[0].as_int(), 5);
+    let r = vm.exec(b"return 5", None).unwrap();
+    assert_eq!(vm.to_int(r[0]), Some(5));
 }
 
 #[test]
@@ -215,7 +224,7 @@ fn gc_reclaims_and_keeps_live_objects() {
     let c = vm.gc_counts();
     assert!(c.tables < 1000, "{c:?}");
     let r = vm.exec(b"local s = 0 for i = 1, 100 do s = s + keep[i][1] end return s", None).unwrap();
-    assert_eq!(r[0].as_int(), 5050);
+    assert_eq!(vm.to_int(r[0]), Some(5050));
     // Closures over dead coroutines keep their upvalues.
     let r = vm
         .exec(
@@ -228,7 +237,7 @@ fn gc_reclaims_and_keeps_live_objects() {
         )
         .unwrap();
     vm.collect();
-    assert_eq!(r[0].as_int(), 42);
+    assert_eq!(vm.to_int(r[0]), Some(42));
     // Pinned values survive with no script reference.
     let t = vm.new_table();
     vm.pin(t);
@@ -260,6 +269,28 @@ fn many_vms_coexist() {
     let mut b = vm_with(Limits::default());
     a.exec(b"x = 1", None).unwrap();
     b.exec(b"x = 2", None).unwrap();
-    assert_eq!(a.exec(b"return x", None).unwrap()[0].as_int(), 1);
-    assert_eq!(b.exec(b"return x", None).unwrap()[0].as_int(), 2);
+    let (ra, rb) = (a.exec(b"return x", None).unwrap(), b.exec(b"return x", None).unwrap());
+    assert_eq!((a.to_int(ra[0]), b.to_int(rb[0])), (Some(1), Some(2)));
+}
+
+#[test]
+fn big_integers_cross_the_host_boundary() {
+    let mut vm = vm_with(Limits::default());
+    let id = vm.int(1_234_567_890_123_456_789);
+    vm.set_global("id", id);
+    let r = vm.exec(b"return id + 1, tostring(id), id == 1234567890123456789, math.maxinteger + 1 == math.mininteger", None).unwrap();
+    assert_eq!(vm.to_int(r[0]), Some(1_234_567_890_123_456_790));
+    assert_eq!(vm.str_lossy(r[1]).unwrap(), "1234567890123456789");
+    assert_eq!((r[2], r[3]), (Value::TRUE, Value::TRUE));
+    assert_eq!(vm.to_number(r[0]), Some(1_234_567_890_123_456_790i64 as f64));
+}
+
+#[test]
+fn big_integer_table_counts_against_memory() {
+    let mut vm = vm_with(Limits { max_memory: 1 << 20, ..Limits::default() });
+    let e = vm.exec(b"local x = math.maxinteger for i = 1, 1000000 do x = x - 1 end", None).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Memory, "{e}");
+    let mut vm = vm_with(Limits { max_memory: 1 << 20, ..Limits::default() });
+    let e = vm.exec(b"local t = {} for i = 1, 1000000 do t[i] = tonumber('9' .. i .. '000000000000') end", None).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Memory, "{e}");
 }

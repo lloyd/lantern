@@ -79,7 +79,7 @@ impl<H> Vm<H> {
     }
 
     pub fn check_num(&mut self, a: &Args, i: usize) -> Result<f64, Error> {
-        match self.arg(a, i).to_f64() {
+        match self.ints.to_f64(self.arg(a, i)) {
             Some(f) => Ok(f),
             None => Err(self.type_error(a, i, "number")),
         }
@@ -96,7 +96,7 @@ impl<H> Vm<H> {
 
     pub fn check_int(&mut self, a: &Args, i: usize) -> Result<i64, Error> {
         let v = self.arg(a, i);
-        match v.to_int() {
+        match self.ints.to_int(v) {
             Some(n) => Ok(n),
             None if v.is_float() => {
                 let f = self.fname(a);

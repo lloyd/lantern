@@ -91,8 +91,9 @@ fn load_baseline(vm: &mut Vm) -> BTreeMap<String, (f64, usize, String)> {
     let t = vm.exec(&src, Some("baseline.lua")).expect("baseline.lua is valid")[0];
     let mut k = Value::NIL;
     while let Some((key, row)) = vm.next(t, k).unwrap() {
-        let ms = vm.raw_get_str(row, "ms").to_f64().unwrap();
-        let kb = vm.raw_get_str(row, "kb").as_int() as usize;
+        let (ms, kb) = (vm.raw_get_str(row, "ms"), vm.raw_get_str(row, "kb"));
+        let ms = vm.to_number(ms).unwrap();
+        let kb = vm.to_int(kb).unwrap() as usize;
         let out = vm.raw_get_str(row, "out");
         m.insert(vm.str_lossy(key).unwrap(), (ms, kb, vm.str_lossy(out).unwrap()));
         k = key;

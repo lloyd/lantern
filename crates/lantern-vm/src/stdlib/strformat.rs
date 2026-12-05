@@ -131,7 +131,7 @@ fn format_into<H>(vm: &mut Vm<H>, a: &Args, f: &[u8], out: &mut Vec<u8>) -> Resu
                 match vm.str_bytes(v) {
                     Some(b) => out.extend_from_slice(b),
                     None => {
-                        fmt_number(v, out);
+                        fmt_number(v, &vm.ints, out);
                     }
                 }
             }
@@ -339,11 +339,16 @@ fn quote<H>(vm: &mut Vm<H>, out: &mut Vec<u8>, v: Value) -> Result<(), Error> {
         } else if f.is_infinite() {
             out.extend_from_slice(if f > 0.0 { b"1e9999" } else { b"-1e9999" });
         } else {
-            fmt_number(v, out);
+            fmt_number(v, &vm.ints, out);
         }
         return Ok(());
     }
-    if v.is_int() || v.is_nil() || v.as_bool().is_some() {
+    if vm.ints.get(v) == Some(i64::MIN) {
+        // `-9223372036854775808` would read back as a float; Lua writes hex.
+        out.extend_from_slice(b"0x8000000000000000");
+        return Ok(());
+    }
+    if v.is_integer() || v.is_nil() || v.as_bool().is_some() {
         vm.display(v, out);
         return Ok(());
     }

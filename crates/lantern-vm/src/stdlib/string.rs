@@ -325,7 +325,7 @@ fn gsub<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
         Some(vm.str_bytes(repl).unwrap().to_vec())
     } else if repl.is_number() {
         let mut t = Vec::new();
-        fmt_number(repl, &mut t);
+        fmt_number(repl, &vm.ints, &mut t);
         Some(t)
     } else {
         None
@@ -412,7 +412,7 @@ fn add_value<H>(vm: &mut Vm<H>, m: &Matcher, s: Value, repl: Value, src: &[u8], 
         out.extend_from_slice(&src[ms..me]);
     } else if let Some(b) = vm.str_bytes(v) {
         out.extend_from_slice(b);
-    } else if !fmt_number(v, out) {
+    } else if !fmt_number(v, &vm.ints, out) {
         return Err(vm.rt_error(&format!("invalid replacement value (a {})", v.type_name())));
     }
     Ok(())
