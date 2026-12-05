@@ -1,0 +1,10 @@
+[package]
+name = "lantern-vm"
+description = "Virtual machine, garbage collector and standard library for the Lantern dialect of Lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lantern-syntax = { path = "../lantern-syntax" }
+lantern-compiler = { path = "../lantern-compiler" }

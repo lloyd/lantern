@@ -1,0 +1,849 @@
+//! The dispatch loop.
+
+use crate::error::{Error, ErrorKind};
+use crate::heap::*;
+use crate::table::{KeyError, Table};
+use crate::value::*;
+use crate::vm::{Arith, Outcome, Vm};
+use lantern_compiler::opcode::*;
+
+mod ops {
+    use lantern_compiler::opcode::Op;
+    pub const MOVE: u8 = Op::Move as u8;
+    pub const LOADK: u8 = Op::LoadK as u8;
+    pub const LOADI: u8 = Op::LoadI as u8;
+    pub const LOADNIL: u8 = Op::LoadNil as u8;
+    pub const LOADTRUE: u8 = Op::LoadTrue as u8;
+    pub const LOADFALSE: u8 = Op::LoadFalse as u8;
+    pub const LOADFALSESKIP: u8 = Op::LoadFalseSkip as u8;
+    pub const GETUPVAL: u8 = Op::GetUpval as u8;
+    pub const SETUPVAL: u8 = Op::SetUpval as u8;
+    pub const GETGLOBAL: u8 = Op::GetGlobal as u8;
+    pub const SETGLOBAL: u8 = Op::SetGlobal as u8;
+    pub const GETFIELD: u8 = Op::GetField as u8;
+    pub const GETTABLE: u8 = Op::GetTable as u8;
+    pub const GETINDEX: u8 = Op::GetIndex as u8;
+    pub const SETFIELD: u8 = Op::SetField as u8;
+    pub const SETTABLE: u8 = Op::SetTable as u8;
+    pub const SETINDEX: u8 = Op::SetIndex as u8;
+    pub const SELF: u8 = Op::SelfOp as u8;
+    pub const NEWTABLE: u8 = Op::NewTable as u8;
+    pub const SETLIST: u8 = Op::SetList as u8;
+    pub const ADD: u8 = Op::Add as u8;
+    pub const SUB: u8 = Op::Sub as u8;
+    pub const MUL: u8 = Op::Mul as u8;
+    pub const DIV: u8 = Op::Div as u8;
+    pub const MOD: u8 = Op::Mod as u8;
+    pub const POW: u8 = Op::Pow as u8;
+    pub const ADDK: u8 = Op::AddK as u8;
+    pub const SUBK: u8 = Op::SubK as u8;
+    pub const MULK: u8 = Op::MulK as u8;
+    pub const DIVK: u8 = Op::DivK as u8;
+    pub const MODK: u8 = Op::ModK as u8;
+    pub const POWK: u8 = Op::PowK as u8;
+    pub const ADDI: u8 = Op::AddI as u8;
+    pub const UNM: u8 = Op::Unm as u8;
+    pub const NOT: u8 = Op::Not as u8;
+    pub const LEN: u8 = Op::Len as u8;
+    pub const CONCAT: u8 = Op::Concat as u8;
+    pub const JMP: u8 = Op::Jmp as u8;
+    pub const EQ: u8 = Op::Eq as u8;
+    pub const LT: u8 = Op::Lt as u8;
+    pub const LE: u8 = Op::Le as u8;
+    pub const EQK: u8 = Op::EqK as u8;
+    pub const EQI: u8 = Op::EqI as u8;
+    pub const LTI: u8 = Op::LtI as u8;
+    pub const LEI: u8 = Op::LeI as u8;
+    pub const GTI: u8 = Op::GtI as u8;
+    pub const GEI: u8 = Op::GeI as u8;
+    pub const TEST: u8 = Op::Test as u8;
+    pub const TESTSET: u8 = Op::TestSet as u8;
+    pub const CALL: u8 = Op::Call as u8;
+    pub const RETURN: u8 = Op::Return as u8;
+    pub const RETURN0: u8 = Op::Return0 as u8;
+    pub const RETURN1: u8 = Op::Return1 as u8;
+    pub const FORPREP: u8 = Op::ForPrep as u8;
+    pub const FORLOOP: u8 = Op::ForLoop as u8;
+    pub const TFORCALL: u8 = Op::TForCall as u8;
+    pub const TFORLOOP: u8 = Op::TForLoop as u8;
+    pub const CLOSURE: u8 = Op::Closure as u8;
+    pub const CLOSE: u8 = Op::Close as u8;
+}
+
+pub(crate) enum CallKind {
+    /// A script frame was pushed.
+    Frame,
+    /// A native ran; its results are in place.
+    Done,
+    Yield,
+}
+
+impl<H> Vm<H> {
+    /// Executes until the frame at index `entry` returns or the coroutine yields.
+    #[allow(unused_assignments)] // `reload!` before an early return
+    pub(crate) fn run(&mut self, entry: usize) -> Result<Outcome, Error> {
+        let _ = entry;
+        let mut proto: *const LProto;
+        let mut code: *const u32;
+        let mut k: *const Value;
+        let mut ic: *const std::cell::Cell<u32>;
+        let mut upv: *const *mut Upval;
+        let mut base: usize;
+        let mut pc: usize;
+        let mut stack: *mut Value;
+        let mut fuel = self.fuel;
+
+        // SAFETY (whole loop): every prototype was checked by `verify` at load, so
+        // each register operand is below its `max_stack`, each constant index is in
+        // `k`, each jump lands inside `code`, and the code ends in a return.
+        // `push_frame` makes the stack at least `base + max_stack` long, and
+        // `stack` is re-read after anything that can reallocate it (every call
+        // out of the loop goes through `protect!` or `reload!`). Protos, constant
+        // arrays, caches and upvalue arrays are owned by Rc/Box and kept alive by
+        // the closure in the frame's function slot, which is on the stack and so
+        // a GC root. Upvalue pointers are valid per `Upval`'s contract.
+        unsafe {
+            macro_rules! load_frame {
+                () => {{
+                    let f = self.frames.last().unwrap_unchecked();
+                    proto = f.proto;
+                    base = f.base;
+                    pc = f.pc;
+                    let p = &*proto;
+                    code = p.code.as_ptr();
+                    k = p.k.as_ptr();
+                    ic = p.ic.as_ptr();
+                    upv = self.heap.closures.items[f.cl as usize].upvals.as_ptr();
+                    stack = self.stack.as_mut_ptr();
+                }};
+            }
+            macro_rules! savepc {
+                () => {{
+                    let n = self.frames.len();
+                    self.frames.get_unchecked_mut(n - 1).pc = pc;
+                    self.fuel = fuel;
+                }};
+            }
+            macro_rules! reload {
+                () => {{
+                    stack = self.stack.as_mut_ptr();
+                    fuel = self.fuel;
+                }};
+            }
+            macro_rules! protect {
+                ($e:expr) => {{
+                    savepc!();
+                    let r = $e;
+                    reload!();
+                    r?
+                }};
+            }
+            macro_rules! r {
+                ($i:expr) => {
+                    *stack.add(base + $i)
+                };
+            }
+            macro_rules! kst {
+                ($i:expr) => {
+                    *k.add($i)
+                };
+            }
+            macro_rules! check_fuel {
+                () => {
+                    if fuel < 0 {
+                        savepc!();
+                        return Err(self.fuel_error());
+                    }
+                };
+            }
+            macro_rules! gc_point {
+                () => {
+                    if self.heap.gc_due {
+                        savepc!();
+                        self.top = base + (*proto).max_stack;
+                        self.maybe_collect();
+                        reload!();
+                    }
+                };
+            }
+            macro_rules! arith {
+                ($a:expr, $x:expr, $y:expr, $op:ident, $int:expr, $flt:expr, $rb:expr, $rc:expr) => {{
+                    let (x, y): (Value, Value) = ($x, $y);
+                    if x.is_int() && y.is_int() {
+                        r!($a) = Value::int($int(x.as_int(), y.as_int()));
+                    } else if x.is_float() && y.is_float() {
+                        r!($a) = Value::float($flt(x.as_float(), y.as_float()));
+                    } else {
+                        let v = protect!(self.arith_meta(Arith::$op, x, y, ($rb, $rc)));
+                        r!($a) = v;
+                    }
+                }};
+            }
+            macro_rules! farith {
+                ($a:expr, $x:expr, $y:expr, $op:ident, $flt:expr, $rb:expr, $rc:expr) => {{
+                    let (x, y): (Value, Value) = ($x, $y);
+                    if let (Some(fx), Some(fy)) = (x.to_f64(), y.to_f64()) {
+                        r!($a) = Value::float($flt(fx, fy));
+                    } else {
+                        let v = protect!(self.arith_meta(Arith::$op, x, y, ($rb, $rc)));
+                        r!($a) = v;
+                    }
+                }};
+            }
+            macro_rules! modop {
+                ($a:expr, $x:expr, $y:expr, $rb:expr, $rc:expr) => {{
+                    let (x, y): (Value, Value) = ($x, $y);
+                    if x.is_int() && y.is_int() && y.as_int() != 0 {
+                        let (p, q) = (x.as_int(), y.as_int());
+                        let m = p % q;
+                        r!($a) = Value::int(if m != 0 && (m ^ q) < 0 { m + q } else { m });
+                    } else if x.is_float() && y.is_float() {
+                        r!($a) = Value::float(crate::vm::fmod_floor(x.as_float(), y.as_float()));
+                    } else {
+                        let v = protect!(self.arith_meta(Arith::Mod, x, y, ($rb, $rc)));
+                        r!($a) = v;
+                    }
+                }};
+            }
+            macro_rules! do_return {
+                ($src:expr, $n:expr) => {{
+                    let src: usize = $src;
+                    let n: usize = $n;
+                    let f = self.frames.pop().unwrap_unchecked();
+                    if let Some(&u) = self.open.last() {
+                        if (*u).slot >= f.base {
+                            self.close_upvals(f.base);
+                        }
+                    }
+                    let mut dest = f.ret;
+                    let mut total = n;
+                    if f.flags & F_PCALL != 0 {
+                        *stack.add(dest) = Value::TRUE;
+                        dest += 1;
+                        total += 1;
+                    }
+                    std::ptr::copy(stack.add(src), stack.add(dest), n);
+                    self.finish_results(f.ret, total, f.nresults);
+                    if f.flags & F_FRESH != 0 {
+                        self.fuel = fuel;
+                        return Ok(Outcome::Return);
+                    }
+                    load_frame!();
+                }};
+            }
+
+            load_frame!();
+            loop {
+                let i = *code.add(pc);
+                pc += 1;
+                fuel -= 1;
+                let a = a(i);
+                match op(i) {
+                    ops::MOVE => r!(a) = r!(b(i)),
+                    ops::LOADK => r!(a) = kst!(bx(i)),
+                    ops::LOADI => r!(a) = Value::int(sbx(i) as i64),
+                    ops::LOADNIL => {
+                        for j in 0..=b(i) {
+                            r!(a + j) = Value::NIL;
+                        }
+                    }
+                    ops::LOADTRUE => r!(a) = Value::TRUE,
+                    ops::LOADFALSE => r!(a) = Value::FALSE,
+                    ops::LOADFALSESKIP => {
+                        r!(a) = Value::FALSE;
+                        pc += 1;
+                    }
+                    ops::GETUPVAL => r!(a) = *(**upv.add(b(i))).v,
+                    ops::SETUPVAL => *(**upv.add(b(i))).v = r!(a),
+                    ops::GETGLOBAL => {
+                        let key = kst!(bx(i));
+                        let g = self.heap.tables.items.get_unchecked(self.globals as usize);
+                        r!(a) = g.get_str_cached(key, &*ic.add(pc - 1));
+                    }
+                    ops::SETGLOBAL => {
+                        let key = kst!(bx(i));
+                        let v = r!(a);
+                        let gid = self.globals;
+                        let g = self.heap.tables.items.get_unchecked_mut(gid as usize);
+                        if !g.set_str_existing(key, v, &*ic.add(pc - 1)) && g.set_hash(key, v) {
+                            protect!(self.table_grew(Value::table(gid)));
+                        }
+                    }
+                    ops::GETFIELD => {
+                        let t = r!(b(i));
+                        let key = kst!(c(i));
+                        if t.is_table() {
+                            let tb = &self.heap.tables.items[t.as_index() as usize];
+                            let v = tb.get_str_cached(key, &*ic.add(pc - 1));
+                            if !v.is_nil() || tb.meta.is_nil() {
+                                r!(a) = v;
+                                continue;
+                            }
+                        }
+                        let v = protect!(self.index_meta(t, key, Some(b(i))));
+                        r!(a) = v;
+                    }
+                    ops::GETTABLE => {
+                        let t = r!(b(i));
+                        let key = r!(c(i));
+                        if t.is_table() {
+                            let tb = &self.heap.tables.items[t.as_index() as usize];
+                            let v = if key.is_int() { tb.get_int(key.as_int()) } else { tb.get(key) };
+                            if !v.is_nil() || tb.meta.is_nil() {
+                                r!(a) = v;
+                                continue;
+                            }
+                        }
+                        let v = protect!(self.index_meta(t, key, Some(b(i))));
+                        r!(a) = v;
+                    }
+                    ops::GETINDEX => {
+                        let t = r!(b(i));
+                        let n = c(i) as i64;
+                        if t.is_table() {
+                            let tb = &self.heap.tables.items[t.as_index() as usize];
+                            let v = tb.get_int(n);
+                            if !v.is_nil() || tb.meta.is_nil() {
+                                r!(a) = v;
+                                continue;
+                            }
+                        }
+                        let v = protect!(self.index_meta(t, Value::int(n), Some(b(i))));
+                        r!(a) = v;
+                    }
+                    ops::SETFIELD => {
+                        let t = r!(a);
+                        let key = kst!(b(i));
+                        let v = r!(c(i));
+                        if t.is_table() {
+                            let tb = &mut self.heap.tables.items[t.as_index() as usize];
+                            if tb.set_str_existing(key, v, &*ic.add(pc - 1)) {
+                                continue;
+                            }
+                            if tb.meta.is_nil() {
+                                if tb.set_hash(key, v) {
+                                    protect!(self.table_grew(t));
+                                }
+                                continue;
+                            }
+                        }
+                        protect!(self.newindex_meta(t, key, v, Some(a)));
+                    }
+                    ops::SETTABLE | ops::SETINDEX => {
+                        let t = r!(a);
+                        let key = if op(i) == ops::SETTABLE { r!(b(i)) } else { Value::int(b(i) as i64) };
+                        let v = r!(c(i));
+                        if t.is_table() {
+                            let tb = &mut self.heap.tables.items[t.as_index() as usize];
+                            if tb.meta.is_nil() {
+                                let res = if key.is_int() { Ok(tb.set_int(key.as_int(), v)) } else { tb.set(key, v) };
+                                match res {
+                                    Ok(false) => {}
+                                    Ok(true) => protect!(self.table_grew(t)),
+                                    Err(e) => {
+                                        savepc!();
+                                        let msg = if e == KeyError::Nil { "index is nil" } else { "index is NaN" };
+                                        return Err(self.rt_error(msg));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        protect!(self.newindex_meta(t, key, v, Some(a)));
+                    }
+                    ops::SELF => {
+                        let obj = r!(b(i));
+                        let key = kst!(c(i));
+                        r!(a + 1) = obj;
+                        if obj.is_table() {
+                            let tb = &self.heap.tables.items[obj.as_index() as usize];
+                            let v = tb.get_str_cached(key, &*ic.add(pc - 1));
+                            if !v.is_nil() || tb.meta.is_nil() {
+                                r!(a) = v;
+                                continue;
+                            }
+                        } else if obj.is_str() && self.string_meta.is_table() {
+                            let h = self.mt_get(self.string_meta, crate::vm::Mm::Index);
+                            if h.is_table() {
+                                r!(a) = self.heap.tables.items[h.as_index() as usize].get_str_cached(key, &*ic.add(pc - 1));
+                                continue;
+                            }
+                        }
+                        let v = protect!(self.index_meta(obj, key, Some(b(i))));
+                        r!(a) = v;
+                    }
+                    ops::NEWTABLE => {
+                        gc_point!();
+                        let id = self.heap.alloc_table(Table::new(b(i), c(i)));
+                        r!(a) = Value::table(id);
+                        if self.limits.max_memory != 0 {
+                            protect!(self.check_memory());
+                        }
+                    }
+                    ops::SETLIST => {
+                        let n = if b(i) != 0 { b(i) } else { self.top - (base + a) - 1 };
+                        let start = *code.add(pc) as i64;
+                        pc += 1;
+                        let t = r!(a);
+                        let tb = &mut self.heap.tables.items[t.as_index() as usize];
+                        let mut grew = false;
+                        for j in 1..=n {
+                            grew |= tb.set_int(start + j as i64, r!(a + j));
+                        }
+                        if grew {
+                            protect!(self.table_grew(t));
+                        }
+                    }
+                    ops::ADD => arith!(a, r!(b(i)), r!(c(i)), Add, i64::wrapping_add, |x: f64, y: f64| x + y, Some(b(i)), Some(c(i))),
+                    ops::SUB => arith!(a, r!(b(i)), r!(c(i)), Sub, i64::wrapping_sub, |x: f64, y: f64| x - y, Some(b(i)), Some(c(i))),
+                    ops::MUL => arith!(a, r!(b(i)), r!(c(i)), Mul, i64::wrapping_mul, |x: f64, y: f64| x * y, Some(b(i)), Some(c(i))),
+                    ops::DIV => farith!(a, r!(b(i)), r!(c(i)), Div, |x: f64, y: f64| x / y, Some(b(i)), Some(c(i))),
+                    ops::POW => farith!(a, r!(b(i)), r!(c(i)), Pow, f64::powf, Some(b(i)), Some(c(i))),
+                    ops::MOD => modop!(a, r!(b(i)), r!(c(i)), Some(b(i)), Some(c(i))),
+                    ops::ADDK => arith!(a, r!(b(i)), kst!(c(i)), Add, i64::wrapping_add, |x: f64, y: f64| x + y, Some(b(i)), None),
+                    ops::SUBK => arith!(a, r!(b(i)), kst!(c(i)), Sub, i64::wrapping_sub, |x: f64, y: f64| x - y, Some(b(i)), None),
+                    ops::MULK => arith!(a, r!(b(i)), kst!(c(i)), Mul, i64::wrapping_mul, |x: f64, y: f64| x * y, Some(b(i)), None),
+                    ops::DIVK => farith!(a, r!(b(i)), kst!(c(i)), Div, |x: f64, y: f64| x / y, Some(b(i)), None),
+                    ops::POWK => farith!(a, r!(b(i)), kst!(c(i)), Pow, f64::powf, Some(b(i)), None),
+                    ops::MODK => modop!(a, r!(b(i)), kst!(c(i)), Some(b(i)), None),
+                    ops::ADDI => {
+                        let x = r!(b(i));
+                        let imm = sc(i);
+                        if x.is_int() {
+                            r!(a) = Value::int(x.as_int().wrapping_add(imm));
+                        } else if x.is_float() {
+                            r!(a) = Value::float(x.as_float() + imm as f64);
+                        } else {
+                            let v = protect!(self.arith_meta(Arith::Add, x, Value::int(imm), (Some(b(i)), None)));
+                            r!(a) = v;
+                        }
+                    }
+                    ops::UNM => {
+                        let x = r!(b(i));
+                        if x.is_int() {
+                            r!(a) = Value::int(x.as_int().wrapping_neg());
+                        } else if x.is_float() {
+                            r!(a) = Value::float(-x.as_float());
+                        } else {
+                            let v = protect!(self.unm_meta(x, Some(b(i))));
+                            r!(a) = v;
+                        }
+                    }
+                    ops::NOT => r!(a) = Value::bool(r!(b(i)).is_falsy()),
+                    ops::LEN => {
+                        let x = r!(b(i));
+                        if x.is_table() && self.heap.tables.items[x.as_index() as usize].meta.is_nil() {
+                            r!(a) = Value::int(self.heap.tables.items[x.as_index() as usize].len() as i64);
+                        } else {
+                            let v = protect!(self.len_meta(x, Some(b(i))));
+                            r!(a) = v;
+                        }
+                    }
+                    ops::CONCAT => {
+                        gc_point!();
+                        let v = protect!(self.concat(base + a, b(i)));
+                        r!(a) = v;
+                    }
+                    ops::JMP => {
+                        let off = sj(i);
+                        pc = (pc as isize + off as isize) as usize;
+                        if off < 0 {
+                            check_fuel!();
+                        }
+                    }
+                    ops::EQ => {
+                        let (x, y) = (r!(a), r!(b(i)));
+                        let eq = if x.0 == y.0 {
+                            !(x.is_float() && x.as_float().is_nan())
+                        } else if x.is_table() && y.is_table() {
+                            protect!(self.equals(x, y))
+                        } else {
+                            x.raw_eq(y)
+                        };
+                        if eq != (c(i) != 0) {
+                            pc += 1;
+                        }
+                    }
+                    ops::LT => {
+                        let (x, y) = (r!(a), r!(b(i)));
+                        let res = if x.is_int() && y.is_int() {
+                            x.as_int() < y.as_int()
+                        } else if x.is_float() && y.is_float() {
+                            x.as_float() < y.as_float()
+                        } else {
+                            protect!(self.less_than(x, y))
+                        };
+                        if res != (c(i) != 0) {
+                            pc += 1;
+                        }
+                    }
+                    ops::LE => {
+                        let (x, y) = (r!(a), r!(b(i)));
+                        let res = if x.is_int() && y.is_int() {
+                            x.as_int() <= y.as_int()
+                        } else if x.is_float() && y.is_float() {
+                            x.as_float() <= y.as_float()
+                        } else {
+                            protect!(self.less_equal(x, y))
+                        };
+                        if res != (c(i) != 0) {
+                            pc += 1;
+                        }
+                    }
+                    ops::EQK => {
+                        if r!(a).raw_eq(kst!(b(i))) != (c(i) != 0) {
+                            pc += 1;
+                        }
+                    }
+                    ops::EQI => {
+                        let x = r!(a);
+                        let imm = sb(i);
+                        let eq = if x.is_int() {
+                            x.as_int() == imm
+                        } else if x.is_float() {
+                            x.as_float() == imm as f64
+                        } else {
+                            false
+                        };
+                        if eq != (c(i) != 0) {
+                            pc += 1;
+                        }
+                    }
+                    ops::LTI | ops::LEI | ops::GTI | ops::GEI => {
+                        let x = r!(a);
+                        let imm = sb(i);
+                        let o = op(i);
+                        let res = if x.is_int() {
+                            let v = x.as_int();
+                            match o {
+                                ops::LTI => v < imm,
+                                ops::LEI => v <= imm,
+                                ops::GTI => v > imm,
+                                _ => v >= imm,
+                            }
+                        } else if x.is_float() {
+                            let (v, m) = (x.as_float(), imm as f64);
+                            match o {
+                                ops::LTI => v < m,
+                                ops::LEI => v <= m,
+                                ops::GTI => v > m,
+                                _ => v >= m,
+                            }
+                        } else {
+                            let m = Value::int(imm);
+                            match o {
+                                ops::LTI => protect!(self.less_than(x, m)),
+                                ops::LEI => protect!(self.less_equal(x, m)),
+                                ops::GTI => protect!(self.less_than(m, x)),
+                                _ => protect!(self.less_equal(m, x)),
+                            }
+                        };
+                        if res != (c(i) != 0) {
+                            pc += 1;
+                        }
+                    }
+                    ops::TEST => {
+                        if r!(a).truthy() != (c(i) != 0) {
+                            pc += 1;
+                        }
+                    }
+                    ops::TESTSET => {
+                        let v = r!(b(i));
+                        if v.truthy() != (c(i) != 0) {
+                            pc += 1;
+                        } else {
+                            r!(a) = v;
+                        }
+                    }
+                    ops::CALL => {
+                        check_fuel!();
+                        let func = base + a;
+                        let nargs = if b(i) != 0 { b(i) - 1 } else { self.top - func - 1 };
+                        let wanted = c(i) as i32 - 1;
+                        savepc!();
+                        if r!(a).is_func() {
+                            self.push_frame(func, nargs, wanted, 0, func)?;
+                            load_frame!();
+                            continue;
+                        }
+                        match self.call_slow(func, nargs, wanted)? {
+                            CallKind::Frame => load_frame!(),
+                            CallKind::Done => reload!(),
+                            CallKind::Yield => return Ok(Outcome::Yield),
+                        }
+                    }
+                    ops::RETURN => {
+                        let n = if b(i) != 0 { b(i) - 1 } else { self.top - (base + a) };
+                        do_return!(base + a, n);
+                    }
+                    ops::RETURN0 => do_return!(base, 0),
+                    ops::RETURN1 => do_return!(base + a, 1),
+                    ops::FORPREP => {
+                        let skip = protect!(self.for_prep(base + a));
+                        if skip {
+                            pc += bx(i) + 1;
+                        }
+                    }
+                    ops::FORLOOP => {
+                        let step = r!(a + 2);
+                        if step.is_int() {
+                            let cnt = r!(a + 1).0;
+                            if cnt > 0 {
+                                r!(a + 1) = Value(cnt - 1);
+                                let idx = Value::int(r!(a).as_int().wrapping_add(step.as_int()));
+                                r!(a) = idx;
+                                r!(a + 3) = idx;
+                                pc -= bx(i);
+                                check_fuel!();
+                            }
+                        } else {
+                            let st = step.as_float();
+                            let idx = r!(a).as_float() + st;
+                            let lim = r!(a + 1).as_float();
+                            if if st > 0.0 { idx <= lim } else { idx >= lim } {
+                                r!(a) = Value::float(idx);
+                                r!(a + 3) = Value::float(idx);
+                                pc -= bx(i);
+                                check_fuel!();
+                            }
+                        }
+                    }
+                    ops::TFORCALL => {
+                        let f = r!(a);
+                        let st = r!(a + 1);
+                        let nres = c(i);
+                        if f == self.next_fn && st.is_table() {
+                            let ctl = r!(a + 2);
+                            match self.heap.tables.items[st.as_index() as usize].next_hinted(ctl, &*ic.add(pc - 1)) {
+                                Ok(Some((kk, vv))) => {
+                                    r!(a + 3) = kk;
+                                    if nres >= 2 {
+                                        r!(a + 4) = vv;
+                                    }
+                                }
+                                Ok(None) => r!(a + 3) = Value::NIL,
+                                Err(()) => {
+                                    savepc!();
+                                    return Err(self.rt_error("invalid key to 'next'"));
+                                }
+                            }
+                            for j in 2..nres {
+                                r!(a + 3 + j) = Value::NIL;
+                            }
+                            continue;
+                        }
+                        if f == self.ipairs_fn && st.is_table() && self.heap.tables.items[st.as_index() as usize].meta.is_nil() {
+                            let n = r!(a + 2).as_int().wrapping_add(1);
+                            let v = self.heap.tables.items[st.as_index() as usize].get_int(n);
+                            if v.is_nil() {
+                                r!(a + 3) = Value::NIL;
+                            } else {
+                                r!(a + 3) = Value::int(n);
+                                if nres >= 2 {
+                                    r!(a + 4) = v;
+                                }
+                                for j in 2..nres {
+                                    r!(a + 3 + j) = Value::NIL;
+                                }
+                            }
+                            continue;
+                        }
+                        r!(a + 3) = f;
+                        r!(a + 4) = st;
+                        r!(a + 5) = r!(a + 2);
+                        check_fuel!();
+                        savepc!();
+                        match self.call_slow(base + a + 3, 2, nres as i32)? {
+                            CallKind::Frame => load_frame!(),
+                            CallKind::Done => reload!(),
+                            CallKind::Yield => return Ok(Outcome::Yield),
+                        }
+                    }
+                    ops::TFORLOOP => {
+                        let v = r!(a + 3);
+                        if !v.is_nil() {
+                            r!(a + 2) = v;
+                            pc -= bx(i);
+                            check_fuel!();
+                        }
+                    }
+                    ops::CLOSURE => {
+                        gc_point!();
+                        let child = (&(*proto).children).get_unchecked(bx(i)).clone();
+                        let mut ups = Vec::with_capacity(child.upvals.len());
+                        for u in child.upvals.iter() {
+                            if u.in_stack {
+                                ups.push(self.find_upval(base + u.index as usize));
+                            } else {
+                                ups.push(*upv.add(u.index as usize));
+                            }
+                        }
+                        let p = std::rc::Rc::as_ptr(&child);
+                        let id = self.heap.closures.alloc(Closure { proto: p, proto_rc: Some(child), upvals: ups.into_boxed_slice() });
+                        self.heap.note_alloc();
+                        r!(a) = Value::func(id);
+                        if self.limits.max_memory != 0 {
+                            protect!(self.check_memory());
+                        }
+                    }
+                    ops::CLOSE => {
+                        self.close_upvals(base + a);
+                    }
+                    _ => {
+                        savepc!();
+                        return Err(self.rt_error("internal: unknown opcode"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Calls something that is not a plain script closure, or is pcall.
+    pub(crate) fn call_slow(&mut self, func: usize, mut nargs: usize, wanted: i32) -> Result<CallKind, Error> {
+        for _ in 0..100 {
+            let f = self.stack[func];
+            if f.is_func() {
+                self.push_frame(func, nargs, wanted, 0, func)?;
+                return Ok(CallKind::Frame);
+            }
+            if f == self.pcall_fn && !f.is_nil() {
+                return self.pcall(func, nargs, wanted);
+            }
+            if f.is_native() {
+                return match self.call_native(func, nargs, false) {
+                    Ok(n) => {
+                        self.finish_results(func, n, wanted);
+                        self.maybe_collect();
+                        Ok(CallKind::Done)
+                    }
+                    Err(e) if e.kind() == ErrorKind::Yield => {
+                        if let (Some(co), 0) = (self.current_co, self.nested) {
+                            self.heap.coroutines.items[co as usize].yield_dest = (func, wanted);
+                            Ok(CallKind::Yield)
+                        } else {
+                            Err(self.yield_refused())
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+            }
+            if !f.is_table() {
+                let name = self.describe_call(func);
+                return Err(self.call_error(f, name));
+            }
+            self.prep_call_meta(func, nargs)?;
+            nargs += 1;
+        }
+        Err(self.rt_error("'__call' chain too long; possible loop"))
+    }
+
+    fn describe_call(&self, func: usize) -> Option<String> {
+        let f = self.frames.last()?;
+        if func < f.base {
+            return None;
+        }
+        self.describe_reg(func - f.base)
+    }
+
+    /// pcall without a nested dispatch loop: the callee runs in a protected frame.
+    fn pcall(&mut self, func: usize, nargs: usize, wanted: i32) -> Result<CallKind, Error> {
+        if nargs == 0 {
+            let e = self.arg_error(1, "pcall", "value expected");
+            return self.pcall_fail(func, e, wanted);
+        }
+        let target = func + 1;
+        let mut n = nargs - 1;
+        for _ in 0..100 {
+            let f = self.stack[target];
+            if f.is_func() {
+                return match self.push_frame(target, n, wanted, F_PCALL, func) {
+                    Ok(()) => Ok(CallKind::Frame),
+                    Err(e) => self.pcall_fail(func, e, wanted),
+                };
+            }
+            if f.is_native() {
+                return match self.call_native(target, n, true) {
+                    Ok(cnt) => {
+                        self.stack[func] = Value::TRUE;
+                        self.finish_results(func, cnt + 1, wanted);
+                        self.maybe_collect();
+                        Ok(CallKind::Done)
+                    }
+                    Err(e) if e.kind() == ErrorKind::Yield => {
+                        let e = self.yield_refused();
+                        self.pcall_fail(func, e, wanted)
+                    }
+                    Err(e) => self.pcall_fail(func, e, wanted),
+                };
+            }
+            if let Err(e) = self.prep_call_meta(target, n) {
+                return self.pcall_fail(func, e, wanted);
+            }
+            n += 1;
+        }
+        let e = self.rt_error("'__call' chain too long; possible loop");
+        self.pcall_fail(func, e, wanted)
+    }
+
+    fn pcall_fail(&mut self, func: usize, e: Error, wanted: i32) -> Result<CallKind, Error> {
+        self.ensure_stack(func + 2 + 8);
+        self.stack[func] = Value::FALSE;
+        self.stack[func + 1] = e.value();
+        self.finish_results(func, 2, wanted);
+        Ok(CallKind::Done)
+    }
+
+    fn for_error(&mut self, what: &str, v: Value) -> Error {
+        self.rt_error(&format!("bad 'for' {what} (number expected, got {})", v.type_name()))
+    }
+
+    /// Prepares a numeric for loop at `ra`; true if it runs zero times.
+    fn for_prep(&mut self, ra: usize) -> Result<bool, Error> {
+        let (init, limit, step) = (self.stack[ra], self.stack[ra + 1], self.stack[ra + 2]);
+        if init.is_int() && step.is_int() {
+            let (i0, st) = (init.as_int(), step.as_int());
+            if st == 0 {
+                return Err(self.rt_error("'for' step is zero"));
+            }
+            let lim = if limit.is_int() {
+                limit.as_int()
+            } else if limit.is_float() {
+                let f = limit.as_float();
+                if f.is_nan() {
+                    return Ok(true);
+                }
+                let f = if st > 0 { f.floor() } else { f.ceil() };
+                f.clamp(MIN_INT as f64, MAX_INT as f64) as i64
+            } else {
+                return Err(self.for_error("limit", limit));
+            };
+            if (st > 0 && i0 > lim) || (st < 0 && i0 < lim) {
+                return Ok(true);
+            }
+            let count = if st > 0 { (lim - i0) as u64 / st as u64 } else { (i0 - lim) as u64 / (-(st + 1) as u64 + 1) };
+            self.stack[ra + 1] = Value(count);
+            self.stack[ra + 3] = init;
+            return Ok(false);
+        }
+        let Some(lim) = limit.to_f64() else {
+            return Err(self.for_error("limit", limit));
+        };
+        let Some(st) = step.to_f64() else {
+            return Err(self.for_error("step", step));
+        };
+        let Some(i0) = init.to_f64() else {
+            return Err(self.for_error("initial value", init));
+        };
+        if st == 0.0 {
+            return Err(self.rt_error("'for' step is zero"));
+        }
+        if if st > 0.0 { !(i0 <= lim) } else { !(i0 >= lim) } {
+            return Ok(true);
+        }
+        self.stack[ra] = Value::float(i0);
+        self.stack[ra + 1] = Value::float(lim);
+        self.stack[ra + 2] = Value::float(st);
+        self.stack[ra + 3] = Value::float(i0);
+        Ok(false)
+    }
+}
