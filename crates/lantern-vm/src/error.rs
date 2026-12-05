@@ -9,6 +9,8 @@ pub enum ErrorKind {
     Syntax,
     /// The instruction budget ran out.
     Fuel,
+    /// The host's check (`Vm::set_check`) asked the run to stop.
+    Interrupted,
     /// Call depth exceeded `Limits::max_call_depth`, or native re-entrancy too deep.
     StackOverflow,
     /// Memory use exceeded `Limits::max_memory`.
@@ -23,6 +25,7 @@ impl ErrorKind {
             ErrorKind::Runtime => "runtime error",
             ErrorKind::Syntax => "syntax error",
             ErrorKind::Fuel => "fuel exhausted",
+            ErrorKind::Interrupted => "interrupted",
             ErrorKind::StackOverflow => "stack overflow",
             ErrorKind::Memory => "memory limit exceeded",
             ErrorKind::Yield => "yield",
