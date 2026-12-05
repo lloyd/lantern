@@ -294,3 +294,38 @@ fn big_integer_table_counts_against_memory() {
     let e = vm.exec(b"local t = {} for i = 1, 1000000 do t[i] = tonumber('9' .. i .. '000000000000') end", None).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Memory, "{e}");
 }
+
+#[test]
+fn fuel_counts_are_exact() {
+    // Every control-flow shape the loop has: if either side, and/or, loops of
+    // each kind, break, calls and tail returns, varargs, constructors,
+    // generic for, pcall, errors, coroutines, metamethods and natives.
+    let scripts: [(&str, u64); 12] = [
+        ("local s = 0 for i = 1, 1000 do if i % 3 == 0 then s = s + i elseif i % 5 == 0 then s = s - 1 else s = s + 1 end end", 5807),
+        ("local i, s = 0, 0 while i < 500 do i = i + 1 if i > 400 then break end s = s + (i > 7 and 1 or 2) end", 5609),
+        ("local n = 0 repeat n = n + 1 local b = n < 50 until not b", 202),
+        ("local function f(n) if n < 2 then return n end return f(n - 1) + f(n - 2) end local x = f(15)", 10854),
+        ("local function g(...) local a, b = ... return select('#', ...) + (a or 0) end local t = {} for i = 1, 100 do t[i] = g(i, 2, 3) end", 1807),
+        ("local t = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60} local s = 0 for k, v in pairs(t) do s = s + v end for i, v in ipairs(t) do s = s - v end", 437),
+        ("local ok, e = pcall(function() local x = nil return x.y end) for i = 1, 10 do pcall(error, i) end", 60),
+        ("local co = coroutine.wrap(function(a) for i = 1, 20 do a = coroutine.yield(a + i) end end) local s = 0 for i = 1, 20 do s = s + co(i) end", 232),
+        ("local mt = { __index = function(t, k) return k * 2 end, __add = function(a, b) return 1 end } local t = setmetatable({}, mt) local s = 0 for i = 1, 50 do s = s + t[i] + (t + t) end", 465),
+        ("local s = string.rep('ab', 1000) local n = 0 for w in s:gmatch('ab') do n = n + 1 end local t = {} for i = 1, 200 do t[i] = (i * 37) % 101 end table.sort(t)", 7254),
+        ("local function t(n) if n == 0 then return 0 end return t(n - 1) end t(100) local x = 2.5 for i = 1, 10, 0.5 do x = x + i end", 552),
+        ("local x = math.maxinteger - 5 for i = 1, 10 do x = x + 1 end for i = math.maxinteger - 3, math.maxinteger do x = i end", 43),
+    ];
+    for (src, want) in scripts {
+        let mut vm = vm_with(Limits { fuel: 10_000_000, ..Limits::default() });
+        vm.exec(src.as_bytes(), None).unwrap();
+        assert_eq!(10_000_000 - vm.fuel_left().unwrap(), want, "{src}");
+    }
+    // Running out stops at the same instruction.
+    let mut vm = vm_with(Limits { fuel: 777, ..Limits::default() });
+    let r = vm.exec(b"local n = 0 local ok = pcall(function() while true do n = n + 1 end end) return n, ok", None).unwrap();
+    assert_eq!((vm.to_int(r[0]), r[1]), (Some(194), Value::FALSE));
+    assert_eq!(vm.fuel_left(), Some(0));
+    // An unlimited budget sits at the top of the i64 range.
+    let mut vm = vm_with(Limits { fuel: 0, ..Limits::default() });
+    let r = vm.exec(b"local s = 0 for i = 1, 100000 do if i % 2 == 0 then s = s + 1 end end return s", None).unwrap();
+    assert_eq!((vm.to_int(r[0]), vm.fuel_left()), (Some(50000), None));
+}

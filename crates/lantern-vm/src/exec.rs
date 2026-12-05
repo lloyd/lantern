@@ -10,6 +10,12 @@ use lantern_compiler::opcode::*;
 /// Marks the iteration count of an integer loop whose indices may leave the
 /// inline range; such loops step through `for_step_big`. The marked count
 /// reads as a negative float, so the collector never takes it for a reference.
+/// The most fuel the dispatch loop holds as an address offset: small enough
+/// that four times it fits an isize, large enough never to run out between
+/// syncs in practice.
+// Tests use a tiny window so the refill path runs constantly.
+const FUEL_WINDOW: i64 = if cfg!(test) { 1 << 6 } else { 1 << 60 };
+
 const SLOW_LOOP: u64 = 1 << 63;
 /// Counts stay below this, so a count never spells a tag either way.
 const MAX_COUNT: u64 = 1 << 62;
@@ -104,6 +110,15 @@ impl<H> Vm<H> {
         let mut stack: *mut Value;
         // `stack + base`: the current frame's registers.
         let mut regs: *mut Value;
+        // The address `ip` reaches when the budget runs out: fuel left is
+        // `(flim - ip) / 4`, so a sequential step charges its instruction
+        // without touching anything, and the check is one compare. Every
+        // other move of `ip` moves `flim` by the same amount, keeping the
+        // count exact. At most `FUEL_WINDOW` of the budget is in `flim`; the
+        // rest waits in `fextra`. `self.fuel` is synced whenever the loop
+        // calls out.
+        let mut flim: usize;
+        let mut fextra: i64;
 
         // SAFETY (whole loop): every prototype was checked by `verify` at load, so
         // each register operand is below its `max_stack`, each constant index is in
@@ -123,6 +138,7 @@ impl<H> Vm<H> {
                     let p = &*proto;
                     let code = p.code.as_ptr();
                     ip = code.add(f.pc);
+                    set_fuel!();
                     k = p.k.as_ptr();
                     icd = p.ic.as_ptr() as isize - code as isize;
                     upv = f.upv;
@@ -130,17 +146,53 @@ impl<H> Vm<H> {
                     regs = stack.add(base);
                 }};
             }
-            macro_rules! savepc {
+            // Loads `self.fuel` into `flim` and `fextra` relative to `ip`.
+            macro_rules! set_fuel {
                 () => {{
-                    let n = self.frames.len();
-                    self.frames.get_unchecked_mut(n - 1).pc =
-                        ip.offset_from((*proto).code.as_ptr()) as usize;
+                    let w = self.fuel.clamp(-FUEL_WINDOW, FUEL_WINDOW);
+                    fextra = self.fuel - w;
+                    flim = ip.addr().wrapping_add_signed(w as isize * 4);
                 }};
             }
+            macro_rules! sync_fuel {
+                () => {
+                    self.fuel = (flim.wrapping_sub(ip.addr()) as isize / 4) as i64 + fextra
+                };
+            }
+            macro_rules! save_ip {
+                () => {{
+                    let n = self.frames.len();
+                    self.frames.get_unchecked_mut(n - 1).pc = ip.offset_from((*proto).code.as_ptr()) as usize;
+                }};
+            }
+            macro_rules! savepc {
+                () => {{
+                    save_ip!();
+                    sync_fuel!();
+                }};
+            }
+            // Moves `ip` into another function's code, carrying the budget.
+            macro_rules! rebase {
+                ($to:expr) => {{
+                    let to: *const u32 = $to;
+                    flim = flim.wrapping_sub(ip.addr()).wrapping_add(to.addr());
+                    ip = to;
+                }};
+            }
+            // After a call out: natives may have charged fuel.
             macro_rules! reload {
                 () => {{
                     stack = self.stack.as_mut_ptr();
                     regs = stack.add(base);
+                    set_fuel!();
+                }};
+            }
+            // Moves `ip` by `d` instructions without charging for the move.
+            macro_rules! jump {
+                ($d:expr) => {{
+                    let d: isize = $d;
+                    ip = ip.offset(d);
+                    flim = flim.wrapping_add_signed(d * 4);
                 }};
             }
             macro_rules! protect {
@@ -181,9 +233,14 @@ impl<H> Vm<H> {
             }
             macro_rules! check_fuel {
                 () => {
-                    if self.fuel < 0 {
+                    if (flim.wrapping_sub(ip.addr()) as isize) < 0 {
+                        std::hint::cold_path();
+                        // The window ran out; the budget may not have.
                         savepc!();
-                        return Err(self.fuel_error());
+                        if self.fuel < 0 {
+                            return Err(self.fuel_error());
+                        }
+                        set_fuel!();
                     }
                 };
             }
@@ -192,10 +249,10 @@ impl<H> Vm<H> {
                     // The verifier guarantees a Jmp follows every test; take it
                     // here rather than through another dispatch.
                     if $res != (c($i) != 0) {
-                        ip = ip.add(1);
+                        jump!(1);
                     } else {
                         let off = sj(*ip);
-                        ip = ip.offset(1 + off as isize);
+                        jump!(1 + off as isize);
                         if off < 0 {
                             check_fuel!();
                         }
@@ -261,6 +318,7 @@ impl<H> Vm<H> {
                 ($src:expr, $n:expr) => {{
                     let src: usize = $src;
                     let n: usize = $n;
+                    sync_fuel!();
                     let f = self.frames.pop().unwrap_unchecked();
                     if let Some(&u) = self.open.last() {
                         if (*u).slot >= f.base {
@@ -287,7 +345,6 @@ impl<H> Vm<H> {
             loop {
                 let i = *ip;
                 ip = ip.add(1);
-                self.fuel -= 1;
                 let a = a(i);
                 match op(i) {
                     ops::MOVE => r!(a) = r!(b(i)),
@@ -302,7 +359,7 @@ impl<H> Vm<H> {
                     ops::LOADFALSE => r!(a) = Value::FALSE,
                     ops::LOADFALSESKIP => {
                         r!(a) = Value::FALSE;
-                        ip = ip.add(1);
+                        jump!(1);
                     }
                     ops::GETUPVAL => r!(a) = *(**upv.add(b(i))).v,
                     ops::SETUPVAL => *(**upv.add(b(i))).v = r!(a),
@@ -435,7 +492,7 @@ impl<H> Vm<H> {
                     ops::SETLIST => {
                         let n = if b(i) != 0 { b(i) } else { self.top - (base + a) - 1 };
                         let start = *ip as i64;
-                        ip = ip.add(1);
+                        jump!(1);
                         let t = r!(a);
                         let tb = &mut self.heap.tables.items[t.as_index() as usize];
                         let mut grew = false;
@@ -500,7 +557,7 @@ impl<H> Vm<H> {
                     }
                     ops::JMP => {
                         let off = sj(i);
-                        ip = ip.offset(off as isize);
+                        jump!(off as isize);
                         if off < 0 {
                             check_fuel!();
                         }
@@ -620,13 +677,14 @@ impl<H> Vm<H> {
                         let func = base + a;
                         let nargs = if b(i) != 0 { b(i) - 1 } else { self.top - func - 1 };
                         let wanted = c(i) as i32 - 1;
-                        savepc!();
+                        save_ip!();
                         if r!(a).is_func() && !(*self.heap.closures.items.get_unchecked(r!(a).as_index() as usize).proto).is_vararg {
                             // `push_frame` and `load_frame!` fused for the common case.
                             // A raw pointer: growing the value stack below does not touch the arena.
                             let cl: *const Closure = self.heap.closures.items.as_ptr().add(r!(a).as_index() as usize);
                             let p = &*(*cl).proto;
                             if self.frames.len() >= self.max_frames {
+                                sync_fuel!();
                                 return Err(self.overflow_error());
                             }
                             let nbase = func + 1;
@@ -642,11 +700,12 @@ impl<H> Vm<H> {
                             proto = (*cl).proto;
                             base = nbase;
                             regs = stack.add(nbase);
-                            ip = p.code.as_ptr();
+                            rebase!(p.code.as_ptr());
                             k = p.k.as_ptr();
                             icd = p.ic.as_ptr() as isize - ip as isize;
                             continue;
                         }
+                        sync_fuel!();
                         match self.call_slow(func, nargs, wanted)? {
                             CallKind::Frame => load_frame!(),
                             CallKind::Done => reload!(),
@@ -674,7 +733,7 @@ impl<H> Vm<H> {
                             base = f.base;
                             let p = &*proto;
                             let code = p.code.as_ptr();
-                            ip = code.add(f.pc);
+                            rebase!(code.add(f.pc));
                             k = p.k.as_ptr();
                             icd = p.ic.as_ptr() as isize - code as isize;
                             upv = f.upv;
@@ -688,7 +747,7 @@ impl<H> Vm<H> {
                         let src = base - nvar;
                         let want = c(i);
                         if want == 0 {
-                            self.fuel -= nvar as i64;
+                            flim = flim.wrapping_sub(nvar * 4);
                             check_fuel!();
                             let end = base + a + nvar;
                             if end + crate::vm::STACK_SLACK > self.stack.len() {
@@ -708,7 +767,7 @@ impl<H> Vm<H> {
                     ops::FORPREP => {
                         let skip = protect!(self.for_prep(base + a));
                         if skip {
-                            ip = ip.add(bx(i) + 1);
+                            jump!(bx(i) as isize + 1);
                         }
                     }
                     ops::FORLOOP => {
@@ -721,12 +780,12 @@ impl<H> Vm<H> {
                             let idx = Value::int(r!(a).as_int() + step.as_int());
                             r!(a) = idx;
                             r!(a + 3) = idx;
-                            ip = ip.sub(bx(i));
+                            jump!(-(bx(i) as isize));
                             check_fuel!();
                         } else if !step.is_float() {
                             if cnt & !SLOW_LOOP != 0 {
                                 slow!(self.for_step_big(base + a));
-                                ip = ip.sub(bx(i));
+                                jump!(-(bx(i) as isize));
                                 check_fuel!();
                             }
                         } else {
@@ -736,7 +795,7 @@ impl<H> Vm<H> {
                             if if st > 0.0 { idx <= lim } else { idx >= lim } {
                                 r!(a) = Value::float(idx);
                                 r!(a + 3) = Value::float(idx);
-                                ip = ip.sub(bx(i));
+                                jump!(-(bx(i) as isize));
                                 check_fuel!();
                             }
                         }
@@ -796,7 +855,7 @@ impl<H> Vm<H> {
                         let v = r!(a + 3);
                         if !v.is_nil() {
                             r!(a + 2) = v;
-                            ip = ip.sub(bx(i));
+                            jump!(-(bx(i) as isize));
                             check_fuel!();
                         }
                     }
@@ -1013,5 +1072,29 @@ impl<H> Vm<H> {
         self.stack[ra + 2] = Value::float(st);
         self.stack[ra + 3] = Value::float(i0);
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vm::{Limits, Vm};
+
+    fn used(src: &str) -> u64 {
+        let mut vm = Vm::new(Limits { fuel: 10_000_000, ..Limits::default() }, ());
+        vm.open_stdlib();
+        vm.exec(src.as_bytes(), None).unwrap();
+        10_000_000 - vm.fuel_left().unwrap()
+    }
+
+    #[test]
+    fn fuel_window_refills_exactly() {
+        // The same counts `tests/host.rs` pins with the full window.
+        assert_eq!(used("local s = 0 for i = 1, 1000 do if i % 3 == 0 then s = s + i elseif i % 5 == 0 then s = s - 1 else s = s + 1 end end"), 5807);
+        assert_eq!(used("local function f(n) if n < 2 then return n end return f(n - 1) + f(n - 2) end local x = f(15)"), 10854);
+        assert_eq!(used("local s = string.rep('ab', 1000) local n = 0 for w in s:gmatch('ab') do n = n + 1 end local t = {} for i = 1, 200 do t[i] = (i * 37) % 101 end table.sort(t)"), 7254);
+        let mut vm = Vm::new(Limits { fuel: 777, ..Limits::default() }, ());
+        vm.open_stdlib();
+        let r = vm.exec(b"local n = 0 local ok = pcall(function() while true do n = n + 1 end end) return n, ok", None).unwrap();
+        assert_eq!(vm.to_int(r[0]), Some(194));
     }
 }
