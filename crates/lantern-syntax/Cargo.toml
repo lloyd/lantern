@@ -1,0 +1,8 @@
+[package]
+name = "lantern-syntax"
+description = "Lexer, parser and syntax tree for the Lantern dialect of Lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

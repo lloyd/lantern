@@ -20,9 +20,9 @@ Lantern is the scripting language AI agents use to write adapters: short program
 
 ## How it works
 
-Nothing is built yet. `wip/20261205-lantern-interpreter.md` is the SOW in flight: the interpreter, its tests and its benchmark baseline.
+```
+crates/lantern-syntax     lexer, parser, syntax tree (src/lexer.rs, parser.rs, ast.rs)
+wip/                      SOWs in flight (empty = nothing in flight)
+```
 
-```
-Cargo.toml   the Rust workspace (no crates yet)
-wip/         SOWs in flight (empty = nothing in flight)
-```
+**Syntax.** `lantern_syntax::parse` turns source bytes into a tree (`ast.rs`): precedence climbing with Lua 5.4 priorities, nesting capped at 200 (`chunk has too many syntax levels`), errors as `SyntaxError { message, span }` with Lua-style text such as `expected 'end', got end of input (to close 'if' at line 3)`. The dialect removes varargs, `//`, bitwise operators, `goto`, local attributes, hex floats and `\u{}` escapes; each is a syntax error. Any primary expression may take suffixes (`"x":upper()`), and only LF counts as a line break. `lexer::parse_numeral` reads a numeral as `tonumber` does. The compiler, VM and library are in flight under `wip/`.
