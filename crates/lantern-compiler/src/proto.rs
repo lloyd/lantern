@@ -38,6 +38,8 @@ pub struct Proto {
     /// Debug info: names for registers in error messages.
     pub locals: Vec<LocalInfo>,
     pub nparams: u8,
+    /// Whether `...` holds the arguments beyond `nparams`.
+    pub is_vararg: bool,
     /// Registers the function needs.
     pub max_stack: u8,
     /// The chunk name used in error positions.

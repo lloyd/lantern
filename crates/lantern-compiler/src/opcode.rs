@@ -97,6 +97,8 @@ pub enum Op {
     TForLoop,
     /// R[A] := closure(Proto[Bx])
     Closure,
+    /// R[A], ..., R[A+C-2] := ... (C = 0: all of them, to top)
+    VarArg,
     /// close upvalues >= R[A]
     Close,
 }

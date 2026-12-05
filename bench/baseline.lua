@@ -2,6 +2,7 @@
 -- ms: fastest run time; kb: peak VM memory; out: printed output.
 return {
   closures = { ms = 55.6, kb = 13, out = "250002500000" },
+  concat = { ms = 125.1, kb = 10955, out = "2289702\t277874\t200" },
   coro = { ms = 34.2, kb = 5, out = "45000150000" },
   fib = { ms = 59.4, kb = 5, out = "832040" },
   gc_churn = { ms = 78.3, kb = 483, out = "750001750000.0\t1000" },

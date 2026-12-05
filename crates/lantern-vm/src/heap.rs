@@ -99,6 +99,7 @@ pub struct LProto {
     pub children: Box<[Rc<LProto>]>,
     pub upvals: Box<[UpvalDesc]>,
     pub nparams: usize,
+    pub is_vararg: bool,
     pub max_stack: usize,
     pub src: Rc<Proto>,
 }
@@ -151,6 +152,8 @@ pub struct Frame {
     /// Results wanted; -1 for all.
     pub nresults: i32,
     pub flags: u8,
+    /// Extra arguments of a vararg call, stored just below `base`.
+    pub nvar: u32,
 }
 
 /// Execution state of a thread: the live one sits in the VM, the others here.

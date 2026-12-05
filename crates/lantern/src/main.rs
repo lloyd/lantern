@@ -1,18 +1,24 @@
-//! `lantern [options] script.lua`: runs a script with the standard library.
+//! `lantern [options] script.lua [args...]`: runs a script with the standard
+//! library; the arguments reach the script as `...`.
 //! Printed lines go to stdout; errors to stderr with exit status 1.
 
 use lantern::{Limits, Vm};
 use std::io::Write;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: lantern [--fuel N] [--memory BYTES] [--depth N] [--dis] [-e CODE | script.lua]";
+const USAGE: &str = "usage: lantern [--fuel N] [--memory BYTES] [--depth N] [--dis] [-e CODE | script.lua [args...]]";
 
 fn main() -> ExitCode {
     let mut limits = Limits::unlimited();
     let mut dis = false;
     let mut src: Option<(Vec<u8>, String)> = None;
+    let mut script_args: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if src.is_some() {
+            script_args.push(a);
+            continue;
+        }
         let mut num = |name: &str| -> Result<u64, String> {
             args.next().and_then(|v| v.parse().ok()).ok_or(format!("{name} needs a number"))
         };
@@ -64,7 +70,10 @@ fn main() -> ExitCode {
     }
     let mut vm = Vm::new(limits, ());
     vm.open_stdlib();
-    let r = vm.exec(&code, Some(&chunk));
+    let r = vm.load(&code, Some(&chunk)).and_then(|f| {
+        let argv: Vec<_> = script_args.iter().map(|a| vm.intern(a.as_bytes())).collect();
+        vm.call(f, &argv)
+    });
     let out = std::io::stdout();
     let mut out = out.lock();
     for line in vm.take_output() {

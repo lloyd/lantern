@@ -607,6 +607,7 @@ impl<H> Vm<H> {
             children: children.into_boxed_slice(),
             upvals: p.upvals.clone().into_boxed_slice(),
             nparams: p.nparams as usize,
+            is_vararg: p.is_vararg,
             max_stack: p.max_stack as usize,
             src: p.clone(),
         }))
@@ -851,12 +852,24 @@ impl<H> Vm<H> {
         if self.frames.len() >= self.max_frames {
             return Err(self.overflow_error());
         }
-        let base = func + 1;
-        self.ensure_stack(base + p.max_stack + STACK_SLACK);
-        for i in nargs..p.nparams {
-            self.stack[base + i] = Value::NIL;
+        let mut base = func + 1;
+        let mut nvar = 0;
+        if p.is_vararg && nargs > p.nparams {
+            // Lua 5.4's layout: the fixed parameters move above the arguments,
+            // leaving the extra ones just below the new base for `VarArg`.
+            nvar = nargs - p.nparams;
+            self.charge(p.nparams as u64)?;
+            let fixed = base;
+            base += nargs;
+            self.ensure_stack(base + p.max_stack + STACK_SLACK);
+            self.stack.copy_within(fixed..fixed + p.nparams, base);
+        } else {
+            self.ensure_stack(base + p.max_stack + STACK_SLACK);
+            for i in nargs..p.nparams {
+                self.stack[base + i] = Value::NIL;
+            }
         }
-        self.frames.push(Frame { cl: cl_id, proto, upv, base, ret, pc: 0, nresults, flags });
+        self.frames.push(Frame { cl: cl_id, proto, upv, base, ret, pc: 0, nresults, flags, nvar: nvar as u32 });
         Ok(())
     }
 
@@ -1020,7 +1033,7 @@ impl<H> Vm<H> {
                         return Err(e);
                     };
                     let fr = self.frames[i];
-                    self.close_upvals(fr.base - 1);
+                    self.close_upvals(fr.ret);
                     self.frames.truncate(i);
                     let dest = fr.ret;
                     self.ensure_stack(dest + 2 + STACK_SLACK);
@@ -1708,6 +1721,15 @@ fn verify(p: &Proto, children: &[Rc<LProto>]) -> Result<(), String> {
                 }
             }
             Op::Return0 => {}
+            Op::VarArg => {
+                if !p.is_vararg {
+                    return Err("'...' in a fixed-arity function".into());
+                }
+                reg(ra)?;
+                if rc > 1 {
+                    reg(ra + rc - 2)?;
+                }
+            }
             Op::Return1 => reg(ra)?,
             Op::ForPrep => {
                 reg(ra + 3)?;
