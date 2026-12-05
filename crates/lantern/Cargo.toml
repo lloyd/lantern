@@ -1,0 +1,11 @@
+[package]
+name = "lantern"
+description = "A small, fast, governable Lua interpreter for deterministic AI-written adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lantern-syntax = { path = "../lantern-syntax" }
+lantern-compiler = { path = "../lantern-compiler" }
+lantern-vm = { path = "../lantern-vm" }
