@@ -156,7 +156,8 @@ impl<H> Vm<H> {
                 () => {
                     if fuel < 0 {
                         savepc!();
-                        return Err(self.fuel_error());
+                        self.next_slice()?;
+                        fuel = self.fuel;
                     }
                 };
             }

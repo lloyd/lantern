@@ -276,3 +276,55 @@ fn many_vms_coexist() {
     assert_eq!(a.exec(b"return x", None).unwrap()[0].as_int(), 1);
     assert_eq!(b.exec(b"return x", None).unwrap()[0].as_int(), 2);
 }
+
+struct Watch {
+    checks: u32,
+    stop_after: u32,
+}
+
+fn watched(fuel: u64, stop_after: u32) -> Vm<Watch> {
+    let mut vm = Vm::new(Limits { fuel, slice: 1000, ..Limits::default() }, Watch { checks: 0, stop_after });
+    vm.open_stdlib();
+    vm.set_check(|w| {
+        w.checks += 1;
+        w.checks < w.stop_after
+    });
+    vm
+}
+
+#[test]
+fn slice_check_interrupts_and_pcall_cannot_escape() {
+    let loops = [
+        "while true do end",
+        "local big = string.rep('x', 1000000) local n = 0 while true do n = n + 1 local s = big .. (n % 2) end",
+        "while true do pcall(function() while true do end end) end",
+        "local co = coroutine.wrap(function() while true do end end) co()",
+    ];
+    for src in loops {
+        let mut vm = watched(0, 5);
+        let e = vm.exec(src.as_bytes(), Some("t")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Interrupted, "{src}: {e}");
+        assert_eq!(vm.host().checks, 5, "{src}");
+        // An interrupted VM stays interrupted until the host refuels it.
+        assert_eq!(vm.exec(b"local x = 0 for i = 1, 10 do x = x + i end", None).unwrap_err().kind(), ErrorKind::Interrupted);
+        vm.host_mut().stop_after = u32::MAX;
+        vm.refuel();
+        assert_eq!(vm.exec(b"return 6 * 7", None).unwrap()[0].as_int(), 42);
+    }
+}
+
+#[test]
+fn slices_do_not_change_fuel() {
+    let src = b"local t = {} for i = 1, 5000 do t[i] = tostring(i) .. 'x' end table.sort(t) local s = ('ab'):rep(3000) return #s:gsub('a', 'cc')";
+    let mut plain = vm_with(Limits { fuel: 10_000_000, ..Limits::default() });
+    let mut sliced = watched(10_000_000, u32::MAX);
+    let a = plain.exec(src, None).unwrap()[0].as_int();
+    let b = sliced.exec(src, None).unwrap()[0].as_int();
+    assert_eq!(a, b);
+    assert_eq!(plain.fuel_left(), sliced.fuel_left());
+    assert!(sliced.host().checks > 10, "{}", sliced.host().checks);
+    // The budget still ends the run, as fuel, when the check never objects.
+    let mut vm = watched(50_000, u32::MAX);
+    assert_eq!(vm.exec(b"while true do end", None).unwrap_err().kind(), ErrorKind::Fuel);
+    assert_eq!(vm.fuel_left(), Some(0));
+}

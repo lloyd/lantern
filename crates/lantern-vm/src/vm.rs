@@ -18,17 +18,20 @@ pub struct Limits {
     pub max_call_depth: u32,
     /// Approximate bytes of heap: tables, closures, coroutines, strings, stacks.
     pub max_memory: usize,
+    /// Instructions between calls to the host's check (`Vm::set_check`), which
+    /// can interrupt the run.  Zero means no check.
+    pub slice: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { fuel: 10_000_000, max_call_depth: 256, max_memory: 0 }
+        Limits { fuel: 10_000_000, max_call_depth: 256, max_memory: 0, slice: 0 }
     }
 }
 
 impl Limits {
     pub fn unlimited() -> Self {
-        Limits { fuel: 0, max_call_depth: 256, max_memory: 0 }
+        Limits { fuel: 0, max_call_depth: 256, max_memory: 0, slice: 0 }
     }
 }
 
@@ -156,7 +159,12 @@ pub struct Vm<H = ()> {
     pub(crate) natives: Vec<NativeEntry<H>>,
     pub(crate) ret_buf: Vec<Value>,
     pub limits: Limits,
+    /// Fuel the dispatch loop counts down: at most one slice of the budget.
     pub(crate) fuel: i64,
+    /// The rest of the budget, moved into `fuel` a slice at a time.
+    pub(crate) fuel_reserve: i64,
+    pub(crate) check: Option<fn(&mut H) -> bool>,
+    pub(crate) interrupted: bool,
     pub(crate) c_depth: u32,
     pub(crate) stack_base: usize,
     pub(crate) peak_memory: usize,
@@ -207,6 +215,9 @@ impl<H> Vm<H> {
             ret_buf: Vec::with_capacity(16),
             limits,
             fuel: 0,
+            fuel_reserve: 0,
+            check: None,
+            interrupted: false,
             c_depth: 0,
             stack_base: 0,
             peak_memory: 0,
@@ -249,8 +260,59 @@ impl<H> Vm<H> {
     }
 
     /// Restores the instruction budget to `limits.fuel`.
+    /// Restores the instruction budget to `limits.fuel` and clears an interrupt.
     pub fn refuel(&mut self) {
-        self.fuel = if self.limits.fuel == 0 { i64::MAX } else { self.limits.fuel.min(i64::MAX as u64) as i64 };
+        let total = if self.limits.fuel == 0 { i64::MAX } else { self.limits.fuel.min(i64::MAX as u64) as i64 };
+        self.interrupted = false;
+        self.fuel = total;
+        self.fuel_reserve = 0;
+        self.split_fuel();
+    }
+
+    /// Moves all but one slice of the budget into the reserve.
+    fn split_fuel(&mut self) {
+        let slice = self.limits.slice.min(i64::MAX as u64) as i64;
+        if slice > 0 && self.fuel > slice {
+            self.fuel_reserve = self.fuel_reserve.saturating_add(self.fuel - slice);
+            self.fuel = slice;
+        }
+    }
+
+    /// Sets the host's check, called every `limits.slice` instructions.  It
+    /// returns false to end the run with `ErrorKind::Interrupted`.  It sees only
+    /// host state, so nothing a script can observe depends on it.
+    pub fn set_check(&mut self, f: fn(&mut H) -> bool) {
+        self.check = Some(f);
+    }
+
+    /// The cold path for fuel below zero: start the next slice and ask the host
+    /// whether to go on, or report the budget spent.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn next_slice(&mut self) -> Result<(), Error> {
+        if self.interrupted {
+            self.fuel = -1;
+            return Err(self.interrupt_error());
+        }
+        if self.fuel_reserve <= 0 || self.fuel.saturating_add(self.fuel_reserve) < 0 {
+            self.fuel = self.fuel.saturating_add(self.fuel_reserve.max(0)).min(-1);
+            self.fuel_reserve = 0;
+            return Err(self.fuel_error());
+        }
+        self.fuel = self.fuel.saturating_add(self.fuel_reserve);
+        self.fuel_reserve = 0;
+        self.split_fuel();
+        if let Some(check) = self.check {
+            if !check(&mut self.host) {
+                // Sticky like fuel: a pcall that catches it fails again at the
+                // next loop back-edge or call.
+                self.interrupted = true;
+                self.fuel_reserve = self.fuel_reserve.saturating_add(self.fuel);
+                self.fuel = -1;
+                return Err(self.interrupt_error());
+            }
+        }
+        Ok(())
     }
 
     /// Instructions left before `fuel exhausted` (None if unlimited).
@@ -258,7 +320,7 @@ impl<H> Vm<H> {
         if self.limits.fuel == 0 {
             None
         } else {
-            Some(self.fuel.max(0) as u64)
+            Some((self.fuel.max(0) + self.fuel_reserve) as u64)
         }
     }
 
@@ -267,7 +329,7 @@ impl<H> Vm<H> {
     pub fn charge(&mut self, n: u64) -> Result<(), Error> {
         self.fuel = self.fuel.saturating_sub(n.min(i64::MAX as u64) as i64);
         if self.fuel < 0 {
-            return Err(self.fuel_error());
+            return self.next_slice();
         }
         Ok(())
     }
@@ -275,6 +337,12 @@ impl<H> Vm<H> {
     pub(crate) fn fuel_error(&mut self) -> Error {
         let mut e = self.rt_error("fuel exhausted");
         e.0.kind = ErrorKind::Fuel;
+        e
+    }
+
+    pub(crate) fn interrupt_error(&mut self) -> Error {
+        let mut e = self.rt_error("interrupted");
+        e.0.kind = ErrorKind::Interrupted;
         e
     }
 
@@ -1484,7 +1552,7 @@ impl<H> Vm<H> {
                 self.frames.clear();
                 self.heap.coroutines.items[id as usize].status = CoStatus::Dead;
                 match e.kind() {
-                    ErrorKind::Runtime | ErrorKind::StackOverflow | ErrorKind::Memory | ErrorKind::Fuel => Ok(Err(e.value())),
+                    ErrorKind::Runtime | ErrorKind::StackOverflow | ErrorKind::Memory | ErrorKind::Fuel | ErrorKind::Interrupted => Ok(Err(e.value())),
                     _ => Err(e),
                 }
             }
