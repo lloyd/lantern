@@ -1,0 +1,9 @@
+[package]
+name = "lantern-compiler"
+description = "Single-pass register bytecode compiler for the Lantern dialect of Lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lantern-syntax = { path = "../lantern-syntax" }
