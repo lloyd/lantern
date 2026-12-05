@@ -127,7 +127,11 @@ impl<H> Vm<H> {
                     let frames = c.st.frames.clone();
                     let open = c.st.open.clone();
                     let entry = c.entry;
+                    let awaiting = c.awaiting;
                     m.push(heap, entry);
+                    if let Some((inner, _)) = awaiting {
+                        m.push(heap, Value::thread(inner));
+                    }
                     m.mark_thread(heap, &stack, &frames, &open);
                 }
                 _ => {}

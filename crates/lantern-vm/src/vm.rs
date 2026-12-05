@@ -151,6 +151,8 @@ pub struct Vm<H = ()> {
     pub(crate) main_saved: ThreadState,
     pub(crate) co_chain: Vec<u32>,
     pub(crate) yield_vals: Vec<Value>,
+    /// The yield in flight was asked for by `request_host_yield`.
+    pub(crate) host_yield: bool,
 
     pub heap: Heap,
     pub strings: Interner,
@@ -207,6 +209,7 @@ impl<H> Vm<H> {
             main_saved: ThreadState::default(),
             co_chain: Vec::new(),
             yield_vals: Vec::new(),
+            host_yield: false,
             heap: Heap::default(),
             strings: Interner::new(),
             globals: 0,
@@ -1068,6 +1071,10 @@ impl<H> Vm<H> {
     }
 
     pub(crate) fn yield_refused(&mut self) -> Error {
+        self.host_yield = false;
+        if let Some(co) = self.current_co {
+            self.heap.coroutines.items[co as usize].awaiting = None;
+        }
         if self.current_co.is_none() {
             self.error_msg("attempt to yield from outside a coroutine")
         } else {
@@ -1091,23 +1098,33 @@ impl<H> Vm<H> {
                     if e.kind() == ErrorKind::Yield {
                         return Err(e);
                     }
-                    let Some(i) = (entry..self.frames.len()).rev().find(|&i| self.frames[i].flags & F_PCALL != 0) else {
-                        return Err(e);
-                    };
-                    let fr = self.frames[i];
-                    self.close_upvals(fr.base - 1);
-                    self.frames.truncate(i);
-                    let dest = fr.ret;
-                    self.ensure_stack(dest + 2 + STACK_SLACK);
-                    self.stack[dest] = Value::FALSE;
-                    self.stack[dest + 1] = e.value();
-                    self.finish_results(dest, 2, fr.nresults);
-                    if fr.flags & F_FRESH != 0 {
-                        return Ok(Outcome::Return);
+                    if let Some(o) = self.catch(entry, e)? {
+                        return Ok(o);
                     }
                 }
             }
         }
+    }
+
+    /// Unwinds `e` to the innermost pcall frame at or above `entry`, leaving
+    /// `false, e` as its results.  Err(e) if none catches it; Some(outcome) if
+    /// the catching frame was the entry's own.
+    pub(crate) fn catch(&mut self, entry: usize, e: Error) -> Result<Option<Outcome>, Error> {
+        let Some(i) = (entry..self.frames.len()).rev().find(|&i| self.frames[i].flags & F_PCALL != 0) else {
+            return Err(e);
+        };
+        let fr = self.frames[i];
+        self.close_upvals(fr.base - 1);
+        self.frames.truncate(i);
+        let dest = fr.ret;
+        self.ensure_stack(dest + 2 + STACK_SLACK);
+        self.stack[dest] = Value::FALSE;
+        self.stack[dest + 1] = e.value();
+        self.finish_results(dest, 2, fr.nresults);
+        if fr.flags & F_FRESH != 0 {
+            return Ok(Some(Outcome::Return));
+        }
+        Ok(None)
     }
 
     /// Adjusts `n` results at `dest` to `wanted` (-1: keep all and set top).
@@ -1455,6 +1472,8 @@ impl<H> Vm<H> {
             entry: f,
             started: false,
             yield_dest: (0, -1),
+            host_wait: false,
+            awaiting: None,
         });
         self.heap.note_alloc();
         Value::thread(id)
@@ -1486,6 +1505,88 @@ impl<H> Vm<H> {
         Err(Error::new(ErrorKind::Yield, Value::NIL))
     }
 
+    /// From a native: suspend every coroutine from the running one out to the
+    /// one the host resumed, handing `vals` to the host.  The host's next resume
+    /// of that coroutine continues this native, with its arguments as the
+    /// native's results.  Script coroutines in between can't tell: their
+    /// `coroutine.resume` or `wrap` call simply hasn't returned yet.
+    pub fn request_host_yield(&mut self, vals: &[Value]) -> Result<(), Error> {
+        if !self.is_yieldable() {
+            return Err(self.yield_refused());
+        }
+        self.yield_vals.clear();
+        self.yield_vals.extend_from_slice(vals);
+        self.host_yield = true;
+        Err(Error::new(ErrorKind::Yield, Value::NIL))
+    }
+
+    /// True after `resume` returns because of `request_host_yield`, false after
+    /// a script's own `coroutine.yield`.
+    pub fn host_yield_pending(&self) -> bool {
+        self.host_yield
+    }
+
+    /// True when `co` is suspended on a host yield, which only the host resumes.
+    pub fn waiting_on_host(&self, co: Value) -> bool {
+        self.heap.coroutines.items[co.as_index() as usize].host_wait
+    }
+
+    /// From `coroutine.resume` or `wrap`, after `inner` stopped on a host
+    /// yield: suspend the running coroutine too, remembering to resume `inner`
+    /// first when the host answers.
+    pub(crate) fn pass_host_yield(&mut self, inner: Value, wrap: bool, vals: Vec<Value>) -> Result<(), Error> {
+        self.host_yield = false;
+        if !self.is_yieldable() {
+            return Err(self.yield_refused());
+        }
+        self.yield_vals = vals;
+        let co = self.current_co.unwrap();
+        self.heap.coroutines.items[co as usize].awaiting = Some((inner.as_index(), wrap));
+        self.host_yield = true;
+        Err(Error::new(ErrorKind::Yield, Value::NIL))
+    }
+
+    /// Resumes the coroutine `id` was waiting on with the host's answer, then
+    /// hands its outcome to `id`'s `coroutine.resume` or `wrap` call site.
+    fn continue_awaiting(&mut self, id: u32, inner: u32, wrap: bool, args: &[Value], slot: usize, wanted: i32) -> Result<Outcome, Error> {
+        self.heap.coroutines.items[inner as usize].host_wait = false;
+        let r = self.resume(Value::thread(inner), args)?;
+        if self.host_yield {
+            self.yield_vals = r.unwrap_or_default();
+            self.heap.coroutines.items[id as usize].awaiting = Some((inner, wrap));
+            return Ok(Outcome::Yield);
+        }
+        let vals = match (r, wrap) {
+            (Ok(vals), false) => std::iter::once(Value::TRUE).chain(vals).collect(),
+            (Err(e), false) => vec![Value::FALSE, e],
+            (Ok(vals), true) => vals,
+            (Err(e), true) => {
+                let err = self.wrap_error(e)?;
+                return match self.catch(0, err)? {
+                    Some(o) => Ok(o),
+                    None => self.execute(0),
+                };
+            }
+        };
+        self.ensure_stack(slot + vals.len() + STACK_SLACK);
+        self.stack[slot..slot + vals.len()].copy_from_slice(&vals);
+        self.finish_results(slot, vals.len(), wanted);
+        self.execute(0)
+    }
+
+    /// The error a `wrap` call raises for a failed coroutine: its message with
+    /// the caller's position in front, as Lua does.
+    pub(crate) fn wrap_error(&mut self, e: Value) -> Result<Error, Error> {
+        if let (Some(msg), Some(w)) = (self.str_bytes(e), self.where_(1)) {
+            let mut text = w.into_bytes();
+            text.push(b' ');
+            text.extend_from_slice(msg);
+            let s = self.new_str(&text)?;
+            return Ok(self.error_value(s));
+        }
+        Ok(self.error_value(e))
+    }
+
     fn swap_thread(&mut self, st: &mut ThreadState) {
         std::mem::swap(&mut self.stack, &mut st.stack);
         std::mem::swap(&mut self.frames, &mut st.frames);
@@ -1504,6 +1605,7 @@ impl<H> Vm<H> {
             _ => return Ok(Err(self.intern(b"cannot resume non-suspended coroutine"))),
         }
         self.check_native_stack()?;
+        self.host_yield = false;
         self.c_depth += 1;
         let prev = self.current_co;
         if let Some(p) = prev {
@@ -1529,6 +1631,8 @@ impl<H> Vm<H> {
             self.stack[0] = entry;
             self.stack[1..1 + args.len()].copy_from_slice(args);
             self.start_coroutine(args.len())
+        } else if let Some((inner, wrap)) = self.heap.coroutines.items[id as usize].awaiting.take() {
+            self.continue_awaiting(id, inner, wrap, args, dest.0, dest.1)
         } else {
             let (slot, wanted) = dest;
             self.ensure_stack(slot + args.len() + STACK_SLACK);
@@ -1544,13 +1648,17 @@ impl<H> Vm<H> {
                 Ok(Ok(vals))
             }
             Ok(Outcome::Yield) => {
-                self.heap.coroutines.items[id as usize].status = CoStatus::Suspended;
+                let c = &mut self.heap.coroutines.items[id as usize];
+                c.status = CoStatus::Suspended;
+                c.host_wait = self.host_yield;
                 Ok(Ok(std::mem::take(&mut self.yield_vals)))
             }
             Err(e) => {
+                self.host_yield = false;
                 self.close_upvals(0);
                 self.frames.clear();
                 self.heap.coroutines.items[id as usize].status = CoStatus::Dead;
+                self.heap.coroutines.items[id as usize].awaiting = None;
                 match e.kind() {
                     ErrorKind::Runtime | ErrorKind::StackOverflow | ErrorKind::Memory | ErrorKind::Fuel | ErrorKind::Interrupted => Ok(Err(e.value())),
                     _ => Err(e),

@@ -328,3 +328,108 @@ fn slices_do_not_change_fuel() {
     assert_eq!(vm.exec(b"while true do end", None).unwrap_err().kind(), ErrorKind::Fuel);
     assert_eq!(vm.fuel_left(), Some(0));
 }
+
+fn fetch(vm: &mut Vm, a: Args) -> Result<(), Error> {
+    let key = vm.arg(&a, 0);
+    vm.request_host_yield(&[key])
+}
+
+/// Runs `src` in a coroutine, answering each host yield of `key` with
+/// `"<key>?"`; returns what it returned and the keys it asked for.
+fn serve(src: &str) -> (Vec<String>, Vec<String>) {
+    let mut vm = vm_with(Limits::default());
+    vm.register("fetch", fetch);
+    let f = vm.load(src.as_bytes(), Some("t")).unwrap();
+    let co = vm.new_coroutine(f);
+    vm.pin(co);
+    let mut asked = Vec::new();
+    let mut answer = Vec::new();
+    loop {
+        let r = vm.resume(co, &answer).unwrap().unwrap_or_else(|e| panic!("{}", vm.display_string(e)));
+        if !vm.host_yield_pending() {
+            return (r.iter().map(|v| vm.display_string(*v)).collect(), asked);
+        }
+        let key = vm.display_string(r[0]);
+        // The coroutines waiting on this answer are reachable only from the
+        // one the host holds.
+        vm.collect();
+        let reply = vm.new_str(format!("{key}?").as_bytes()).unwrap();
+        asked.push(key);
+        answer = vec![reply];
+    }
+}
+
+#[test]
+fn host_yields_pass_through_script_coroutines() {
+    // A paginator inside a paginator: the requests reach the host, and the
+    // scripts' own yields stay with the scripts.
+    let (out, asked) = serve(
+        "local function pages()
+           return coroutine.wrap(function() for i = 1, 3 do coroutine.yield(fetch(i)) end end)
+         end
+         local function marked()
+           return coroutine.wrap(function() for p in pages() do coroutine.yield(p .. '!') end end)
+         end
+         local s = ''
+         for x in marked() do s = s .. x end
+         return s",
+    );
+    assert_eq!(out, ["1?!2?!3?!"]);
+    assert_eq!(asked, ["1", "2", "3"]);
+
+    let (out, _) = serve("local co = coroutine.create(function(a) return a .. fetch('k') end) return coroutine.resume(co, 'x')");
+    assert_eq!(out, ["true", "xk?"]);
+
+    let (out, _) = serve("return coroutine.resume(coroutine.create(function() local t = {} return fetch('q') .. #t end))");
+    assert_eq!(out, ["true", "q?0"]);
+
+    let (out, _) = serve("local ok, v = pcall(function() return fetch('p') end) return ok, v");
+    assert_eq!(out, ["true", "p?"]);
+}
+
+#[test]
+fn a_wrap_that_fails_after_a_host_yield_raises_at_its_call() {
+    let (out, _) = serve(
+        "local w = coroutine.wrap(function() local v = fetch('x') error('bad ' .. v, 0) end)
+         local ok, e = pcall(function() return w() end)
+         return ok, e",
+    );
+    assert_eq!(out[0], "false");
+    assert!(out[1].ends_with("bad x?"), "{out:?}");
+    let (out, _) = serve(
+        "local co = coroutine.create(function() local v = fetch('y') error('no ' .. v, 0) end)
+         return coroutine.resume(co)",
+    );
+    assert_eq!(out, ["false", "no y?"]);
+}
+
+#[test]
+fn only_the_host_resumes_a_coroutine_waiting_on_it() {
+    let mut vm = vm_with(Limits::default());
+    vm.register("fetch", fetch);
+    let a = vm
+        .load(b"inner = coroutine.create(function() return fetch('a') end) return coroutine.resume(inner)", None)
+        .unwrap();
+    let b = vm.load(b"return coroutine.resume(inner)", None).unwrap();
+    let (a, b) = (vm.new_coroutine(a), vm.new_coroutine(b));
+    vm.pin(a);
+    vm.pin(b);
+    let r = vm.resume(a, &[]).unwrap().unwrap();
+    assert!(vm.host_yield_pending());
+    assert_eq!(vm.display_string(r[0]), "a");
+    let r = vm.resume(b, &[]).unwrap().unwrap();
+    assert!(!vm.host_yield_pending());
+    assert_eq!(vm.display_string(r[1]), "cannot resume a coroutine waiting on the host");
+    let reply = vm.intern(b"done");
+    let r = vm.resume(a, &[reply]).unwrap().unwrap();
+    assert_eq!((vm.display_string(r[0]), vm.display_string(r[1])), ("true".into(), "done".into()));
+    // A script's own yield is not a host yield.
+    let c = vm.load(b"coroutine.yield(5)", None).unwrap();
+    let c = vm.new_coroutine(c);
+    vm.pin(c);
+    vm.resume(c, &[]).unwrap().unwrap();
+    assert!(!vm.host_yield_pending());
+    // Where a host yield can't pass, the script gets an error, not a wedge.
+    let (out, _) = serve("local co = coroutine.create(function() return fetch('z') end) return pcall(coroutine.resume, co)");
+    assert_eq!(out[0], "false");
+}

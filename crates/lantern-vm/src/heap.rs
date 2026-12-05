@@ -171,11 +171,16 @@ pub struct Coroutine {
     pub started: bool,
     /// Where the next resume's values go: (slot, wanted).
     pub yield_dest: (usize, i32),
+    /// Suspended by a host yield; only the host may resume it.
+    pub host_wait: bool,
+    /// The coroutine this one resumed when a host yield passed through it, and
+    /// whether that resume was a `wrap` call (true) or `coroutine.resume`.
+    pub awaiting: Option<(u32, bool)>,
 }
 
 impl Coroutine {
     pub fn dead() -> Coroutine {
-        Coroutine { st: ThreadState::default(), status: CoStatus::Dead, entry: Value::NIL, started: true, yield_dest: (0, 0) }
+        Coroutine { st: ThreadState::default(), status: CoStatus::Dead, entry: Value::NIL, started: true, yield_dest: (0, 0), host_wait: false, awaiting: None }
     }
 }
 
