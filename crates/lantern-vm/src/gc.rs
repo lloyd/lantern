@@ -138,10 +138,20 @@ impl<H> Vm<H> {
         let mut mem = heap.mem;
         freed += heap.tables.sweep(|_, t| {
             mem = mem.saturating_sub(t.accounted);
-            t.clear();
+            t.recycle();
         });
         heap.mem = mem;
-        freed += heap.closures.sweep(|_, c| *c = Closure::dead());
+        let mut vecs = std::mem::take(&mut heap.upvec_pool);
+        freed += heap.closures.sweep(|_, c| {
+            let v = std::mem::take(&mut c.upvals);
+            if vecs.len() < POOL_MAX && v.capacity() <= 16 {
+                let mut v = v;
+                v.clear();
+                vecs.push(v);
+            }
+            *c = Closure::dead();
+        });
+        heap.upvec_pool = vecs;
         freed += heap.nclosures.sweep(|_, c| c.upvals = Vec::new());
         freed += heap.coroutines.sweep(|_, c| {
             for &u in &c.st.open {
@@ -156,19 +166,21 @@ impl<H> Vm<H> {
             *c = Coroutine::dead();
         });
         let before = heap.upvals.len();
-        heap.upvals.retain(|&u| {
+        let mut list = std::mem::take(&mut heap.upvals);
+        list.retain(|&u| {
             // SAFETY: every pointer in the list is a live Box; unmarked ones are
-            // unreachable from any closure or open list, so freeing them is safe.
+            // unreachable from any closure or open list, so releasing them is safe.
             unsafe {
                 if (*u).marked {
                     (*u).marked = false;
                     true
                 } else {
-                    drop(Box::from_raw(u));
+                    heap.release_upval(u);
                     false
                 }
             }
         });
+        heap.upvals = list;
         freed += before - heap.upvals.len();
 
         heap.threshold = (heap.live_count() * 2).max(INITIAL_THRESHOLD);

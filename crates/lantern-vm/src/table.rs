@@ -118,6 +118,36 @@ impl Table {
         *self = Table::new(0, 0);
     }
 
+    /// Empties a dead table for reuse. Small buffers are kept so the next table
+    /// allocated in this slot needs no malloc; large ones are released.
+    pub fn recycle(&mut self) {
+        const KEEP: usize = 16;
+        if self.arr.capacity() > KEEP || self.keys.capacity() > KEEP || !self.index.is_empty() || !self.order.is_empty() {
+            self.clear();
+            return;
+        }
+        self.arr.clear();
+        self.keys.clear();
+        self.vals.clear();
+        self.nil_entries = 0;
+        self.order_state = Order::Entry;
+        self.has_str = false;
+        self.has_content = false;
+        self.has_ident = false;
+        self.content_sorted = true;
+        self.last_content = Value::NIL;
+        self.meta = Value::NIL;
+        self.mm_absent.set(0);
+        self.accounted = 0;
+    }
+
+    /// Prepares a recycled table for new use with the given size hints.
+    pub fn reuse(&mut self, narr: usize, nhash: usize) {
+        self.arr.reserve(narr);
+        self.keys.reserve(nhash);
+        self.vals.reserve(nhash);
+    }
+
     /// Approximate heap bytes owned by this table.
     pub fn size_bytes(&self) -> usize {
         std::mem::size_of::<Table>()

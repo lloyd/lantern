@@ -43,7 +43,7 @@ pub const MAX_STR_LEN: usize = 1 << 30;
 /// Hops through `__index` / `__newindex` tables before giving up.
 const MAX_META_CHAIN: usize = 100;
 /// Free registers kept above every frame for natives' convenience.
-const STACK_SLACK: usize = 8;
+pub(crate) const STACK_SLACK: usize = 8;
 
 /// Arguments of a native call; they live on the VM stack at `base..base+n`.
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +156,10 @@ pub struct Vm<H = ()> {
     pub(crate) c_depth: u32,
     pub(crate) stack_base: usize,
     pub(crate) peak_memory: usize,
+    pub(crate) fmt_buf: Vec<u8>,
+    pub(crate) fmt_out: Vec<u8>,
+    /// `limits.max_call_depth` as a frame count, `usize::MAX` when unlimited.
+    pub(crate) max_frames: usize,
     pub(crate) rng: u64,
     pub(crate) output: Vec<Vec<u8>>,
     pub(crate) host: H,
@@ -202,6 +206,9 @@ impl<H> Vm<H> {
             c_depth: 0,
             stack_base: 0,
             peak_memory: 0,
+            fmt_buf: Vec::new(),
+            fmt_out: Vec::new(),
+            max_frames: usize::MAX,
             rng: 12345,
             output: Vec::new(),
             host,
@@ -217,7 +224,7 @@ impl<H> Vm<H> {
             closure_bytes: 0,
         };
         vm.refuel();
-        vm.globals = vm.heap.alloc_table(Table::new(0, 32));
+        vm.globals = vm.heap.alloc_table(0, 32);
         for (i, n) in MM_NAMES.iter().enumerate() {
             vm.mm[i] = Value::str(vm.strings.intern(n.as_bytes()).0);
         }
@@ -311,11 +318,11 @@ impl<H> Vm<H> {
     // ---- tables ----
 
     pub fn new_table(&mut self) -> Value {
-        Value::table(self.heap.alloc_table(Table::new(0, 0)))
+        Value::table(self.heap.alloc_table(0, 0))
     }
 
     pub fn new_table_with(&mut self, narr: usize, nhash: usize) -> Value {
-        Value::table(self.heap.alloc_table(Table::new(narr, nhash)))
+        Value::table(self.heap.alloc_table(narr, nhash))
     }
 
     #[inline]
@@ -557,7 +564,7 @@ impl<H> Vm<H> {
         if !lp.upvals.is_empty() {
             return Err(self.error_msg("main chunk cannot have upvalues"));
         }
-        let id = self.heap.closures.alloc(Closure { proto: Rc::as_ptr(&lp), proto_rc: Some(lp), upvals: Box::new([]) });
+        let id = self.heap.closures.alloc(Closure { proto: Rc::as_ptr(&lp), proto_rc: Some(lp), upvals: Vec::new() });
         self.heap.note_alloc();
         Ok(Value::func(id))
     }
@@ -779,7 +786,7 @@ impl<H> Vm<H> {
     }
 
     #[cold]
-    fn grow_stack(&mut self, n: usize) {
+    pub(crate) fn grow_stack(&mut self, n: usize) {
         let old = self.stack.as_ptr();
         let new_len = n.max(self.stack.len() * 2);
         self.stack.resize(new_len, Value::NIL);
@@ -838,9 +845,10 @@ impl<H> Vm<H> {
         let cl_id = self.stack[func].as_index();
         let cl = &self.heap.closures.items[cl_id as usize];
         let proto = cl.proto;
+        let upv = cl.upvals.as_ptr();
         // SAFETY: a live closure's proto is kept alive by its Rc.
         let p = unsafe { &*proto };
-        if self.limits.max_call_depth != 0 && self.frames.len() >= self.limits.max_call_depth as usize {
+        if self.frames.len() >= self.max_frames {
             return Err(self.overflow_error());
         }
         let base = func + 1;
@@ -848,7 +856,7 @@ impl<H> Vm<H> {
         for i in nargs..p.nparams {
             self.stack[base + i] = Value::NIL;
         }
-        self.frames.push(Frame { cl: cl_id, proto, base, ret, pc: 0, nresults, flags });
+        self.frames.push(Frame { cl: cl_id, proto, upv, base, ret, pc: 0, nresults, flags });
         Ok(())
     }
 
@@ -973,6 +981,11 @@ impl<H> Vm<H> {
         let sp = &marker as *const u8 as usize;
         if self.c_depth == 0 {
             self.stack_base = sp;
+            // `limits` is a public field: pick up changes at each outermost entry.
+            self.max_frames = match self.limits.max_call_depth {
+                0 => usize::MAX,
+                d => d as usize,
+            };
         } else if self.c_depth >= MAX_NATIVE_DEPTH || self.stack_base.saturating_sub(sp) > MAX_NATIVE_STACK {
             return Err(self.overflow_error());
         }
@@ -1586,6 +1599,11 @@ fn verify(p: &Proto, children: &[Rc<LProto>]) -> Result<(), String> {
         let i = p.code[pc];
         let o = Op::from_u8(op(i)).ok_or("unknown opcode")?;
         let (ra, rb, rc) = (a(i), b(i), c(i));
+        if matches!(o, Op::Eq | Op::Lt | Op::Le | Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI | Op::Test | Op::TestSet)
+            && p.code.get(pc + 1).and_then(|&j| Op::from_u8(op(j))) != Some(Op::Jmp)
+        {
+            return Err("test not followed by a jump".into());
+        }
         match o {
             Op::Move | Op::Unm | Op::Not | Op::Len => {
                 reg(ra)?;
