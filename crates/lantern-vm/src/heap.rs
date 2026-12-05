@@ -106,14 +106,19 @@ pub struct LProto {
 pub struct Closure {
     pub proto: *const LProto,
     pub proto_rc: Option<Rc<LProto>>,
-    pub upvals: Box<[*mut Upval]>,
+    pub upvals: Vec<*mut Upval>,
 }
 
 impl Closure {
     pub fn dead() -> Closure {
-        Closure { proto: std::ptr::null(), proto_rc: None, upvals: Box::new([]) }
+        Closure { proto: std::ptr::null(), proto_rc: None, upvals: Vec::new() }
     }
 }
+
+/// Freed objects' buffers kept for reuse, so steady-state allocation of
+/// closures and upvalues needs no malloc. Bounded so a burst of garbage does
+/// not pin memory.
+pub const POOL_MAX: usize = 4096;
 
 pub struct NClosure {
     pub f: u32,
@@ -136,6 +141,9 @@ pub const F_PCALL: u8 = 2;
 pub struct Frame {
     pub cl: u32,
     pub proto: *const LProto,
+    /// The closure's upvalue array. Its buffer never moves: the vector is
+    /// fixed once the closure exists and the frame keeps the closure alive.
+    pub upv: *const *mut Upval,
     pub base: usize,
     /// Where results go.
     pub ret: usize,
@@ -177,6 +185,10 @@ pub struct Heap {
     pub nclosures: Arena<NClosure>,
     pub coroutines: Arena<Coroutine>,
     pub upvals: Vec<*mut Upval>,
+    /// Freed upvalue boxes, ready for `new_upval`.
+    pub upval_pool: Vec<*mut Upval>,
+    /// Emptied upvalue arrays of freed closures.
+    pub upvec_pool: Vec<Vec<*mut Upval>>,
     /// Allocations since the last collection that count toward the threshold.
     pub threshold: usize,
     pub gc_due: bool,
@@ -193,6 +205,8 @@ impl Default for Heap {
             nclosures: Arena::default(),
             coroutines: Arena::default(),
             upvals: Vec::new(),
+            upval_pool: Vec::new(),
+            upvec_pool: Vec::new(),
             threshold: INITIAL_THRESHOLD,
             gc_due: false,
             gc_paused: 0,
@@ -215,13 +229,45 @@ impl Heap {
         }
     }
 
-    pub fn alloc_table(&mut self, t: Table) -> u32 {
-        let id = self.tables.alloc(t);
+    pub fn alloc_table(&mut self, narr: usize, nhash: usize) -> u32 {
+        let id = match self.tables.free.pop() {
+            Some(id) => {
+                self.tables.live += 1;
+                self.tables.alive[id as usize / 64] |= 1 << (id % 64);
+                self.tables.items[id as usize].reuse(narr, nhash);
+                id
+            }
+            None => self.tables.alloc(Table::new(narr, nhash)),
+        };
         let tb = &mut self.tables.items[id as usize];
         tb.accounted = tb.size_bytes();
         self.mem += tb.accounted;
         self.note_alloc();
         id
+    }
+
+    /// An empty upvalue array, reused when one is pooled.
+    #[inline]
+    pub fn upvec(&mut self, n: usize) -> Vec<*mut Upval> {
+        match self.upvec_pool.pop() {
+            Some(mut v) => {
+                v.reserve(n);
+                v
+            }
+            None => Vec::with_capacity(n),
+        }
+    }
+
+    /// Releases a dead upvalue box: pooled, or freed when the pool is full.
+    ///
+    /// # Safety
+    /// `u` must be a box from `new_upval` that nothing refers to any more.
+    pub unsafe fn release_upval(&mut self, u: *mut Upval) {
+        if self.upval_pool.len() < POOL_MAX {
+            self.upval_pool.push(u);
+        } else {
+            drop(Box::from_raw(u));
+        }
     }
 
     /// Re-measures a table after it grew; returns the new memory total.
@@ -235,7 +281,15 @@ impl Heap {
     }
 
     pub fn new_upval(&mut self, v: *mut Value, slot: usize) -> *mut Upval {
-        let u = Box::into_raw(Box::new(Upval { v, closed: Value::NIL, slot, marked: false }));
+        let fresh = Upval { v, closed: Value::NIL, slot, marked: false };
+        let u = match self.upval_pool.pop() {
+            Some(u) => {
+                // SAFETY: pooled pointers are boxes no closure or list refers to.
+                unsafe { *u = fresh };
+                u
+            }
+            None => Box::into_raw(Box::new(fresh)),
+        };
         self.upvals.push(u);
         u
     }
@@ -243,9 +297,9 @@ impl Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        for &u in &self.upvals {
-            // SAFETY: every pointer in `upvals` came from Box::into_raw in new_upval
-            // and is freed only here or in the sweep, which also removes it from the list.
+        for &u in self.upvals.iter().chain(self.upval_pool.iter()) {
+            // SAFETY: every pointer in `upvals` and `upval_pool` came from
+            // Box::into_raw in new_upval, and each is in exactly one of them.
             unsafe { drop(Box::from_raw(u)) };
         }
     }

@@ -16,7 +16,8 @@ Lantern is the scripting language AI agents use to write adapters: short program
 6. **Determinism is a contract.** Nothing a script can observe may depend on addresses, hashing, time, the OS or the environment. *Why:* adapters must replay exactly.
 7. **No script can hurt the host.** Every loop, recursion, native helper and allocation a script can drive is bounded by fuel, depth, stack bytes or memory, and reports an error instead of aborting. *Why:* the code is written by machines and not reviewed line by line.
 8. **The dialect is fixed by the scripting-runtime spec.** Keep its [K] behaviour, never reproduce a [D] defect, and take Lua 5.4 behaviour for [C] quirks, except the three exceptions listed under Dialect. *Why:* agents learn one language and it must not move under them.
-9. **Who rules:** Lloyd Hilaiel accepts SOWs and amendments to Purpose and Rules.
+9. **Performance is locked.** `cargo run --release -p lantern-bench -- --check` must pass before a change lands; the baseline moves only in a commit that says why. *Why:* speed lost silently is never found again.
+10. **Who rules:** Lloyd Hilaiel accepts SOWs and amendments to Purpose and Rules.
 
 ## How it works
 
@@ -26,6 +27,7 @@ crates/lantern-compiler   single-pass register bytecode compiler and disassemble
 crates/lantern-vm         values, tables, strings, VM, GC, coroutines, limits, stdlib
 crates/lantern            the public facade (src/lib.rs) and the `lantern` CLI (src/main.rs)
 tests/lua                 self-checking Lua conformance scripts
+bench                     benchmark harness (src/main.rs), workloads/, baseline.lua
 wip/                      SOWs in flight (empty = nothing in flight)
 ```
 
@@ -61,3 +63,5 @@ Everything else is absent on purpose: no `io`, `os`, `debug`, `load`, `require`,
 **Host API** (`crates/lantern/src/lib.rs` re-exports `lantern-vm`): `Vm::new(limits, host_state)`, `open_stdlib`, `exec`, `load`, `call`, `resume`, `register` and `native_closure` for natives, `get_global`/`set_global`, table and string helpers, `pin`, `collect`, `gc_counts`, `memory_used`, `memory_peak`, `refuel`, `fuel_left`, RNG state get/set. Errors carry a kind (`Runtime`, `Syntax`, `Fuel`, `StackOverflow`, `Memory`), the script's error value and a rendered `chunk:line: message`.
 
 **Tests.** `cargo test` runs unit tests in each crate, `crates/lantern/tests/host.rs` (limits, fuel, GC, determinism, natives, host yields) and `crates/lantern/tests/conformance.rs`, which runs every `tests/lua/*.lua` script. Scripts check themselves with `assert` and end by printing `<name> ok`. Scripts not starting with `-- lantern-only` must also pass under the reference `lua5.4` when it is installed.
+
+**Benchmarks.** `cargo run --release -p lantern-bench -- [--lua] [--check] [--save] [names]` runs the 14 workloads in `bench/workloads` in fresh VMs, 7 times each, and prints the fastest run time, compile time and peak VM memory; `--lua` adds `lua5.4` for comparison. `--check` fails if any workload's output changed, its time exceeds the baseline by 15% plus 0.5 ms, or its peak memory by 10%. `--save` rewrites `bench/baseline.lua`.

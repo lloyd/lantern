@@ -6,7 +6,7 @@ use crate::fmt::fmt_number;
 use crate::value::Value;
 use crate::vm::{Args, Vm, MAX_STR_LEN};
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq)]
 struct Spec {
     left: bool,
     plus: bool,
@@ -17,10 +17,30 @@ struct Spec {
     prec: Option<usize>,
 }
 
+impl Spec {
+    fn is_plain(&self) -> bool {
+        *self == Spec::default()
+    }
+}
+
 pub(super) fn format<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let fs = vm.check_str(&a, 0)?;
-    let f = vm.str_bytes(fs).unwrap().to_vec();
-    let mut out: Vec<u8> = Vec::with_capacity(f.len() + 16);
+    // Reused buffers: a copy of the format (a `%s` may run `__tostring`, which
+    // can move the string pool) and the output.
+    let mut f = std::mem::take(&mut vm.fmt_buf);
+    f.clear();
+    f.extend_from_slice(vm.str_bytes(fs).unwrap());
+    let mut out = std::mem::take(&mut vm.fmt_out);
+    out.clear();
+    let r = format_into(vm, &a, &f, &mut out);
+    let r = r.and_then(|()| vm.new_str(&out));
+    vm.fmt_buf = f;
+    vm.fmt_out = out;
+    vm.ret1(r?)
+}
+
+fn format_into<H>(vm: &mut Vm<H>, a: &Args, f: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    let a = *a;
     let mut argi = 1;
     let mut i = 0;
     while i < f.len() {
@@ -65,9 +85,10 @@ pub(super) fn format<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
             sp.prec = Some(p);
         }
         let conv = f.get(i).copied();
-        let spec_text = String::from_utf8_lossy(&f[start - 1..(i + 1).min(f.len())]).into_owned();
+        let spec_end = (i + 1).min(f.len());
+        let spec_text = || String::from_utf8_lossy(&f[start - 1..spec_end]).into_owned();
         if i - start > 5 + 2 + 1 + 2 || wn > 2 || pn > 2 || conv.is_none() {
-            return Err(vm.rt_error(&format!("invalid conversion '{}' to 'format'", spec_text)));
+            return Err(vm.rt_error(&format!("invalid conversion '{}' to 'format'", spec_text())));
         }
         let conv = conv.unwrap();
         i += 1;
@@ -79,27 +100,40 @@ pub(super) fn format<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
         match conv {
             b'd' | b'i' => {
                 let v = vm.check_int(&a, n)?;
-                fmt_int(&mut out, v, 10, false, sp);
+                if sp.is_plain() {
+                    crate::fmt::fmt_int(v, out);
+                } else {
+                    fmt_int(out, v, 10, false, sp);
+                }
             }
             b'x' => {
                 let v = vm.check_int(&a, n)?;
-                fmt_int(&mut out, v, 16, false, sp);
+                fmt_int(out, v, 16, false, sp);
             }
             b'X' => {
                 let v = vm.check_int(&a, n)?;
-                fmt_int(&mut out, v, 16, true, sp);
+                fmt_int(out, v, 16, true, sp);
             }
             b'o' => {
                 let v = vm.check_int(&a, n)?;
-                fmt_int(&mut out, v, 8, false, sp);
+                fmt_int(out, v, 8, false, sp);
             }
             b'c' => {
                 let v = vm.check_int(&a, n)?;
-                pad(&mut out, &[v as u8], sp.width, sp.left);
+                pad(out, &[v as u8], sp.width, sp.left);
             }
             b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
                 let v = vm.check_num(&a, n)?;
-                fmt_float(&mut out, v, conv, sp);
+                fmt_float(out, v, conv, sp);
+            }
+            b's' if sp.is_plain() && (vm.arg(&a, n).is_str() || vm.arg(&a, n).is_number()) => {
+                let v = vm.arg(&a, n);
+                match vm.str_bytes(v) {
+                    Some(b) => out.extend_from_slice(b),
+                    None => {
+                        fmt_number(v, out);
+                    }
+                }
             }
             b's' => {
                 let v = vm.arg(&a, n);
@@ -109,20 +143,19 @@ pub(super) fn format<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
                     Some(p) if p < b.len() => &b[..p],
                     _ => b,
                 };
-                pad(&mut out, b, sp.width, sp.left);
+                pad(out, b, sp.width, sp.left);
             }
             b'q' => {
                 let v = vm.arg(&a, n);
-                quote(vm, &mut out, v)?;
+                quote(vm, out, v)?;
             }
-            _ => return Err(vm.rt_error(&format!("invalid conversion '{}' to 'format'", spec_text))),
+            _ => return Err(vm.rt_error(&format!("invalid conversion '{}' to 'format'", spec_text()))),
         }
         if out.len() > MAX_STR_LEN {
             return Err(vm.error_msg("resulting string too large"));
         }
     }
-    let r = vm.new_str(&out)?;
-    vm.ret1(r)
+    Ok(())
 }
 
 fn pad(out: &mut Vec<u8>, body: &[u8], width: usize, left: bool) {

@@ -17,9 +17,23 @@ pub fn fmt_float(f: f64, out: &mut Vec<u8>) {
     }
 }
 
+/// Decimal digits without going through `core::fmt`, which is slow for hot paths.
 pub fn fmt_int(i: i64, out: &mut Vec<u8>) {
-    use std::io::Write;
-    let _ = write!(out, "{i}");
+    let mut buf = [0u8; 20];
+    let mut n = i.unsigned_abs();
+    let mut p = buf.len();
+    loop {
+        p -= 1;
+        buf[p] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if i < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&buf[p..]);
 }
 
 /// Appends the text of a number; false if `v` is not a number.
@@ -38,6 +52,15 @@ pub fn fmt_number(v: Value, out: &mut Vec<u8>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn int_rendering() {
+        for i in [0i64, 7, -7, 10, 99, 100, -140737488355328, i64::MIN, i64::MAX] {
+            let mut v = Vec::new();
+            fmt_int(i, &mut v);
+            assert_eq!(String::from_utf8(v).unwrap(), i.to_string());
+        }
+    }
 
     fn s(f: f64) -> String {
         let mut v = Vec::new();

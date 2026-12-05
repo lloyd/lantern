@@ -1,0 +1,10 @@
+[package]
+name = "lantern-bench"
+description = "Benchmark harness: workload timings, memory, and a locked baseline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+lantern = { path = "../crates/lantern" }

@@ -21,6 +21,8 @@ pub const NCLOSURE_BIT: u64 = 1 << 47;
 
 pub const MAX_INT: i64 = (1 << 47) - 1;
 pub const MIN_INT: i64 = -(1 << 47);
+/// The one NaN bit pattern values hold.
+pub const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
@@ -75,8 +77,23 @@ impl Value {
     pub fn int(i: i64) -> Value {
         Value::tagged(TAG_INT, i as u64)
     }
+    /// A float. NaNs are canonicalised: a NaN's payload bits could otherwise
+    /// spell a tag and be read as a reference.
     #[inline(always)]
     pub fn float(f: f64) -> Value {
+        if f.is_nan() {
+            Value(CANON_NAN)
+        } else {
+            Value(f.to_bits())
+        }
+    }
+
+    /// A float produced by IEEE `+`, `-` or `*` from operands that are already
+    /// values. Those operations return either an operand's NaN (canonical,
+    /// since every value is) or the hardware default NaN (sign bit, exponent
+    /// and quiet bit only), and both sort below every tag, so no check is needed.
+    #[inline(always)]
+    pub(crate) fn float_arith(f: f64) -> Value {
         Value(f.to_bits())
     }
     #[inline(always)]
@@ -288,6 +305,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nans_never_alias_tags() {
+        let forged = f64::from_bits(0xFFFC_0000_0000_0001);
+        assert!(forged.is_nan());
+        let v = Value::float(forged);
+        assert!(v.is_float() && !v.is_table());
+        assert_eq!(v.0, CANON_NAN);
+        let hw = Value::float_arith(Value::float(0.0).as_float() / Value::float(0.0).as_float());
+        assert!(hw.is_float());
+        let inf = f64::INFINITY;
+        assert!(Value::float_arith(inf - inf).is_float());
+        assert!(Value::float_arith(inf * 0.0).is_float());
+        assert!(Value::float_arith(v.as_float() + 1.0).is_float());
+    }
+
+    #[test]
     fn boxing_roundtrips() {
         for i in [0, 1, -1, MAX_INT, MIN_INT, 12345678901234] {
             assert_eq!(Value::int(i).as_int(), i);
@@ -297,7 +329,11 @@ mod tests {
         for f in [0.0, -0.0, 1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN, f64::MIN_POSITIVE] {
             let v = Value::float(f);
             assert!(v.is_float());
-            assert_eq!(v.as_float().to_bits(), f.to_bits());
+            if f.is_nan() {
+                assert!(v.as_float().is_nan());
+            } else {
+                assert_eq!(v.as_float().to_bits(), f.to_bits());
+            }
         }
         assert!(Value::NIL.is_falsy() && Value::FALSE.is_falsy() && Value::TRUE.truthy());
         assert!(Value::int(0).truthy());
