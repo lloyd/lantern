@@ -1,0 +1,251 @@
+//! The host API: limits, fuel, errors, GC, determinism, natives, host yields.
+
+use lantern::{Args, Error, ErrorKind, Limits, Value, Vm};
+
+fn vm_with(limits: Limits) -> Vm {
+    let mut vm = Vm::new(limits, ());
+    vm.open_stdlib();
+    vm
+}
+
+fn run(src: &str) -> Result<Vec<Value>, Error> {
+    vm_with(Limits::default()).exec(src.as_bytes(), Some("t"))
+}
+
+fn err(src: &str) -> Error {
+    run(src).expect_err("expected an error")
+}
+
+#[test]
+fn returns_values() {
+    let mut vm = vm_with(Limits::default());
+    let r = vm.exec(b"return 1, 2.5, 'x', nil, true", None).unwrap();
+    assert_eq!(r.len(), 5);
+    assert_eq!(r[0].as_int(), 1);
+    assert_eq!(r[1].as_float(), 2.5);
+    assert_eq!(vm.str_lossy(r[2]).unwrap(), "x");
+    assert!(r[3].is_nil());
+    assert_eq!(r[4], Value::TRUE);
+}
+
+#[test]
+fn fuel_stops_infinite_loops() {
+    let mut vm = vm_with(Limits { fuel: 10_000, ..Limits::default() });
+    let e = vm.exec(b"while true do end", Some("t")).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Fuel);
+    assert!(e.message().contains("fuel exhausted"), "{e}");
+    // pcall can catch it, but the budget stays spent so the loop still dies.
+    vm.refuel();
+    let e = vm.exec(b"while true do pcall(function() while true do end end) end", Some("t")).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Fuel);
+    // Refuel restores exactly the budget and the VM is usable afterwards.
+    vm.refuel();
+    assert_eq!(vm.fuel_left(), Some(10_000));
+    assert_eq!(vm.exec(b"return 1 + 1", None).unwrap()[0].as_int(), 2);
+}
+
+#[test]
+fn fuel_is_deterministic() {
+    let src = b"local s = 0 for i = 1, 1000 do s = s + i end return s";
+    let mut a = vm_with(Limits::default());
+    let mut b = vm_with(Limits::default());
+    a.exec(src, None).unwrap();
+    b.exec(src, None).unwrap();
+    assert_eq!(a.fuel_left(), b.fuel_left());
+    assert!(a.fuel_left().unwrap() < 10_000_000 - 1000);
+}
+
+#[test]
+fn native_work_is_charged() {
+    let mut vm = vm_with(Limits { fuel: 50_000, ..Limits::default() });
+    let e = vm
+        .exec(b"local s = string.rep('a', 40) return s:match(string.rep('a?', 40) .. string.rep('a', 40))", Some("t"))
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Fuel, "{e}");
+    let mut vm = vm_with(Limits { fuel: 100_000, ..Limits::default() });
+    let e = vm.exec(b"local t = {} for i = 1, 5000 do t[i] = -i end table.sort(t, function(a, b) return a < b end)", None);
+    assert_eq!(e.unwrap_err().kind(), ErrorKind::Fuel);
+}
+
+#[test]
+fn pathological_patterns_are_bounded() {
+    let e = err("return string.rep('(', 300):match(string.rep('(', 300))");
+    assert!(e.message().contains("too many captures") || e.message().contains("too complex"), "{e}");
+}
+
+#[test]
+fn call_depth_is_limited() {
+    let e = err("local function f(n) return 1 + f(n + 1) end return f(1)");
+    assert_eq!(e.kind(), ErrorKind::StackOverflow);
+    assert!(e.message().contains("stack overflow"));
+    let r = run("local function f(n) if n == 0 then return 0 end return 1 + f(n - 1) end return f(200)").unwrap();
+    assert_eq!(r[0].as_int(), 200);
+    // Metamethod recursion goes through native re-entry and is bounded too.
+    let e = err("local t = setmetatable({}, {}) getmetatable(t).__index = function(s, k) return s[k] end return t.x");
+    assert_eq!(e.kind(), ErrorKind::StackOverflow);
+}
+
+#[test]
+fn memory_is_limited() {
+    let mut vm = vm_with(Limits { max_memory: 4 << 20, ..Limits::default() });
+    let e = vm.exec(b"local t = {} for i = 1, 10000000 do t[i] = {i} end", Some("t")).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Memory, "{e}");
+    let mut vm = vm_with(Limits { max_memory: 4 << 20, ..Limits::default() });
+    let e = vm.exec(b"local s = 'x' while true do s = s .. s end", Some("t")).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Memory, "{e}");
+    // Garbage does not count against the limit once collected.
+    let mut vm = vm_with(Limits { max_memory: 4 << 20, ..Limits::default() });
+    vm.exec(b"for i = 1, 200000 do local t = {i, i, i} end", None).unwrap();
+}
+
+#[test]
+fn huge_strings_raise() {
+    let e = err("return string.rep('x', 1099511627776)");
+    assert!(e.message().contains("resulting string too large"), "{e}");
+}
+
+#[test]
+fn errors_render_with_position() {
+    let e = err("local x = nil\nreturn x.y");
+    assert_eq!(e.message(), "t:2: attempt to index a nil value (local 'x')");
+    let e = err("error('boom')");
+    assert_eq!(e.message(), "t:1: boom");
+    let e = err("error({})");
+    assert!(e.value().is_table());
+    let e = err("return 1 +");
+    assert_eq!(e.kind(), ErrorKind::Syntax);
+    assert!(e.message().starts_with("t:1:"), "{e}");
+}
+
+#[test]
+fn removed_syntax_is_rejected() {
+    for src in ["local function f(...) end", "return 7 // 2", "return 1 & 2", "goto x", "local x <const> = 1", "return 0x1p4"] {
+        let e = err(src);
+        assert_eq!(e.kind(), ErrorKind::Syntax, "{src}: {e}");
+    }
+    assert!(err("break").message().contains("break outside a loop"));
+}
+
+#[test]
+fn failed_runs_unwind_fully() {
+    let mut vm = vm_with(Limits { fuel: 5000, ..Limits::default() });
+    assert!(vm.exec(b"local function f() while true do end end f()", None).is_err());
+    vm.refuel();
+    let r = vm.exec(b"return 'fresh'", None).unwrap();
+    assert_eq!(vm.str_lossy(r[0]).unwrap(), "fresh");
+}
+
+#[test]
+fn natives_and_host_state() {
+    struct Host {
+        calls: u32,
+    }
+    fn add(vm: &mut Vm<Host>, a: Args) -> Result<(), Error> {
+        vm.host_mut().calls += 1;
+        let x = vm.check_int(&a, 0)?;
+        let y = vm.check_int(&a, 1)?;
+        vm.ret1(Value::int(x + y))
+    }
+    let mut vm = Vm::new(Limits::default(), Host { calls: 0 });
+    vm.open_stdlib();
+    vm.register("add", add);
+    let r = vm.exec(b"return add(2, 3) + add(1, 1)", None).unwrap();
+    assert_eq!(r[0].as_int(), 7);
+    assert_eq!(vm.host().calls, 2);
+    let e = vm.exec(b"return add('x', 1)", Some("t")).unwrap_err();
+    assert_eq!(e.message(), "t:1: bad argument #1 to 'add' (number expected, got string)");
+    let f = vm.get_global("add");
+    assert_eq!(vm.call(f, &[Value::int(40), Value::int(2)]).unwrap()[0].as_int(), 42);
+}
+
+#[test]
+fn host_requested_yield() {
+    fn fetch(vm: &mut Vm, a: Args) -> Result<(), Error> {
+        let key = vm.arg(&a, 0);
+        vm.request_yield(&[key])
+    }
+    let mut vm = vm_with(Limits::default());
+    vm.register("fetch", fetch);
+    let f = vm.load(b"local a = fetch('x') local b = fetch('y') return a .. b", None).unwrap();
+    let co = vm.new_coroutine(f);
+    vm.pin(co);
+    let r = vm.resume(co, &[]).unwrap().unwrap();
+    assert_eq!(vm.str_lossy(r[0]).unwrap(), "x");
+    let v1 = vm.intern(b"1");
+    let r = vm.resume(co, &[v1]).unwrap().unwrap();
+    assert_eq!(vm.str_lossy(r[0]).unwrap(), "y");
+    let v2 = vm.intern(b"2");
+    let r = vm.resume(co, &[v2]).unwrap().unwrap();
+    assert_eq!(vm.str_lossy(r[0]).unwrap(), "12");
+    // On the main thread the request is refused with an error, not a wedge.
+    let e = vm.exec(b"return fetch('z')", Some("t")).unwrap_err();
+    assert!(e.message().contains("outside a coroutine"), "{e}");
+    assert_eq!(vm.exec(b"return 5", None).unwrap()[0].as_int(), 5);
+}
+
+#[test]
+fn yield_across_native_boundary_is_an_error() {
+    let r = run(
+        "local co = coroutine.create(function() table.sort({3, 2, 1}, function(a, b) coroutine.yield() return a < b end) end)
+         local ok, e = coroutine.resume(co) return ok, e",
+    )
+    .unwrap();
+    assert_eq!(r[0], Value::FALSE);
+}
+
+#[test]
+fn gc_reclaims_and_keeps_live_objects() {
+    let mut vm = vm_with(Limits::unlimited());
+    vm.exec(b"keep = {} for i = 1, 100 do keep[i] = {i} end for i = 1, 100000 do local g = {i} end", None).unwrap();
+    vm.collect();
+    let c = vm.gc_counts();
+    assert!(c.tables < 1000, "{c:?}");
+    let r = vm.exec(b"local s = 0 for i = 1, 100 do s = s + keep[i][1] end return s", None).unwrap();
+    assert_eq!(r[0].as_int(), 5050);
+    // Closures over dead coroutines keep their upvalues.
+    let r = vm
+        .exec(
+            b"local get
+              local co = coroutine.create(function() local x = 41 get = function() x = x + 1 return x end coroutine.yield() end)
+              coroutine.resume(co) co = nil
+              for i = 1, 50000 do local g = {} end
+              return get()",
+            None,
+        )
+        .unwrap();
+    vm.collect();
+    assert_eq!(r[0].as_int(), 42);
+    // Pinned values survive with no script reference.
+    let t = vm.new_table();
+    vm.pin(t);
+    vm.collect();
+    vm.raw_set_str(t, "ok", Value::TRUE).unwrap();
+    assert_eq!(vm.raw_get_str(t, "ok"), Value::TRUE);
+}
+
+#[test]
+fn runs_are_deterministic() {
+    let src = br#"
+        local t = {}
+        for i = 1, 200 do t["k" .. (i * 37 % 101)] = math.random(1000) end
+        local s = ""
+        for k, v in pairs(t) do s = s .. k .. "=" .. v .. ";" end
+        print(s, tostring({}), tostring(print))
+    "#;
+    let out = |_: ()| {
+        let mut vm = vm_with(Limits::default());
+        vm.exec(src, None).unwrap();
+        vm.take_output()
+    };
+    assert_eq!(out(()), out(()));
+}
+
+#[test]
+fn many_vms_coexist() {
+    let mut a = vm_with(Limits::default());
+    let mut b = vm_with(Limits::default());
+    a.exec(b"x = 1", None).unwrap();
+    b.exec(b"x = 2", None).unwrap();
+    assert_eq!(a.exec(b"return x", None).unwrap()[0].as_int(), 1);
+    assert_eq!(b.exec(b"return x", None).unwrap()[0].as_int(), 2);
+}
