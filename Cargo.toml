@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lantern-syntax"]
+members = ["crates/lantern-syntax", "crates/lantern-compiler"]
 
 [workspace.package]
 version = "0.1.0"

@@ -22,7 +22,10 @@ Lantern is the scripting language AI agents use to write adapters: short program
 
 ```
 crates/lantern-syntax     lexer, parser, syntax tree (src/lexer.rs, parser.rs, ast.rs)
+crates/lantern-compiler   single-pass register bytecode compiler and disassembler
 wip/                      SOWs in flight (empty = nothing in flight)
 ```
 
-**Syntax.** `lantern_syntax::parse` turns source bytes into a tree (`ast.rs`): precedence climbing with Lua 5.4 priorities, nesting capped at 200 (`chunk has too many syntax levels`), errors as `SyntaxError { message, span }` with Lua-style text such as `expected 'end', got end of input (to close 'if' at line 3)`. The dialect removes varargs, `//`, bitwise operators, `goto`, local attributes, hex floats and `\u{}` escapes; each is a syntax error. Any primary expression may take suffixes (`"x":upper()`), and only LF counts as a line break. `lexer::parse_numeral` reads a numeral as `tonumber` does. The compiler, VM and library are in flight under `wip/`.
+**Syntax.** `lantern_syntax::parse` turns source bytes into a tree (`ast.rs`): precedence climbing with Lua 5.4 priorities, nesting capped at 200. The dialect removes varargs, `//`, bitwise operators, `goto`, local attributes, hex floats and `\u{}` escapes. Any primary expression may take suffixes (`"x":upper()`), and only LF counts as a line break.
+
+**Compiler.** `lantern_compiler::compile` walks the tree once and emits 32-bit register instructions (`opcode.rs`: 8-bit opcode, A, B, C, or 16-bit Bx, or a 24-bit jump) into a `Proto` (`proto.rs`) with constants, line numbers, upvalue descriptors and local-variable ranges for error messages. It folds comparisons into conditional jumps, uses constant and small-immediate operand forms, closes captured locals per loop iteration, and enforces 200 locals, 255 upvalues and 250 registers per function. `examples/dis.rs` prints the bytecode. The VM and library are in flight under `wip/`.
