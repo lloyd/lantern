@@ -24,18 +24,20 @@ fn length<H>(vm: &mut Vm<H>, t: Value) -> Result<i64, Error> {
         return Ok(vm.table(t).len() as i64);
     }
     let n = vm.len(t)?;
-    match n.to_int() {
+    match vm.to_int(n) {
         Some(i) => Ok(i),
         None => Err(vm.rt_error("object length is not an integer")),
     }
 }
 
 fn geti<H>(vm: &mut Vm<H>, t: Value, i: i64) -> Result<Value, Error> {
-    vm.index(t, Value::int(i))
+    let k = vm.int(i);
+    vm.index(t, k)
 }
 
 fn seti<H>(vm: &mut Vm<H>, t: Value, i: i64, v: Value) -> Result<(), Error> {
-    vm.set_index(t, Value::int(i), v)
+    let k = vm.int(i);
+    vm.set_index(t, k, v)
 }
 
 fn insert<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
@@ -172,8 +174,9 @@ fn sort<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let log = 64 - (n as u64).leading_zeros() as u64;
     if comp.is_nil() && items.iter().all(|v| v.is_number()) {
         vm.charge(n as u64 * log / 4)?;
+        let ints = &vm.ints;
         merge_sort(&mut items, |x, y| {
-            Ok::<_, ()>(if x.is_int() && y.is_int() { x.as_int() < y.as_int() } else { x.to_f64().unwrap() < y.to_f64().unwrap() })
+            Ok::<_, ()>(if x.is_int() && y.is_int() { x.as_int() < y.as_int() } else { ints.cmp(x, y) == Some(std::cmp::Ordering::Less) })
         })
         .ok();
     } else if comp.is_nil() && items.iter().all(|v| v.is_str()) {
@@ -241,12 +244,12 @@ fn concat<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let j = if vm.arg(&a, 3).is_nil() { length(vm, t)? } else { vm.check_int(&a, 3)? };
     let mut out = Vec::new();
     let mut k = i;
-    while k <= j {
+    while k <= j && i <= j {
         let v = geti(vm, t, k)?;
         if v.is_str() {
             out.extend_from_slice(vm.str_bytes(v).unwrap());
         } else if v.is_number() {
-            fmt_number(v, &mut out);
+            fmt_number(v, &vm.ints, &mut out);
         } else {
             return Err(vm.error_msg(&format!("invalid value ({}) at index {k} in table for 'concat'", v.type_name())));
         }
@@ -264,6 +267,9 @@ fn concat<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
         let max = vm.limits.max_memory;
         if max != 0 && vm.memory_used() + out.capacity() > max {
             return Err(vm.memory_error());
+        }
+        if k == j {
+            break;
         }
         k += 1;
     }

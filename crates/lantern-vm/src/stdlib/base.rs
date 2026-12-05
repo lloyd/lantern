@@ -64,7 +64,7 @@ fn tonumber<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
             v
         } else if let Some(b) = vm.str_bytes(v) {
             match parse_numeral(b) {
-                Some(Tok::Int(i)) => Value::int(i),
+                Some(Tok::Int(i)) => vm.int(i),
                 Some(Tok::Float(f)) => Value::float(f),
                 _ => Value::NIL,
             }
@@ -96,7 +96,7 @@ fn tonumber<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
             }
         }
     }
-    let r = if ok { Value::int(if neg { n.wrapping_neg() } else { n }) } else { Value::NIL };
+    let r = if ok { vm.int(if neg { n.wrapping_neg() } else { n }) } else { Value::NIL };
     vm.ret1(r)
 }
 
@@ -165,7 +165,7 @@ fn rawset<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
 fn rawequal<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let x = vm.check_any(&a, 0)?;
     let y = vm.check_any(&a, 1)?;
-    vm.ret1(Value::bool(x.raw_eq(y)))
+    vm.ret1(Value::bool(vm.raw_equal(x, y)))
 }
 
 /// Only callable as a `pcall` value captured outside the dispatch loop (from a

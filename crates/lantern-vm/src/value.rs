@@ -1,6 +1,7 @@
 //! Every value is one 64-bit word. A float is its own bit pattern; every other
 //! kind is a quiet NaN whose top 16 bits are a tag above every NaN the FPU can
-//! produce (0x7FF8.. and 0xFFF8..), leaving a 48-bit payload.
+//! produce (0x7FF8.. and 0xFFF8..), leaving a 48-bit payload. Integers that fit
+//! in 48 bits are inline; larger ones are indices into `ints::Ints`.
 
 use std::fmt;
 
@@ -19,8 +20,10 @@ pub const TAG_THREAD: u64 = 0xFFFF;
 /// from plain registry entries.
 pub const NCLOSURE_BIT: u64 = 1 << 47;
 
-pub const MAX_INT: i64 = (1 << 47) - 1;
-pub const MIN_INT: i64 = -(1 << 47);
+/// Big integers share the primitive tag; this payload bit marks them, and the
+/// low 32 bits index the VM's integer table.
+pub const BIG_BIT: u64 = 1 << 47;
+const BIG_HI: u64 = (TAG_PRIM << 1) | 1;
 /// The one NaN bit pattern values hold.
 pub const CANON_NAN: u64 = 0x7FF8_0000_0000_0000;
 
@@ -41,10 +44,10 @@ pub enum Kind {
     Thread,
 }
 
-/// Wraps to 48 bits, sign-extended: all integer arithmetic is modulo 2^48.
+/// Whether an integer fits inline in a value's 48-bit payload.
 #[inline(always)]
-pub fn wrap48(i: i64) -> i64 {
-    (i << 16) >> 16
+pub fn fits_inline(i: i64) -> bool {
+    (i << 16) >> 16 == i
 }
 
 impl Value {
@@ -73,9 +76,16 @@ impl Value {
             Value::FALSE
         }
     }
+    /// An inline integer; `i` must fit in 48 bits. Use `Ints::int` (or
+    /// `Vm::int`) for any i64.
     #[inline(always)]
-    pub fn int(i: i64) -> Value {
+    pub(crate) fn int(i: i64) -> Value {
+        debug_assert!(fits_inline(i));
         Value::tagged(TAG_INT, i as u64)
+    }
+    #[inline(always)]
+    pub(crate) fn big(id: u32) -> Value {
+        Value((TAG_PRIM << TAG_SHIFT) | BIG_BIT | id as u64)
     }
     /// A float. NaNs are canonicalised: a NaN's payload bits could otherwise
     /// spell a tag and be read as a reference.
@@ -137,13 +147,69 @@ impl Value {
     pub fn is_float(self) -> bool {
         self.0 < (TAG_MIN << TAG_SHIFT)
     }
+    /// An inline integer: the fast-path test.
     #[inline(always)]
     pub fn is_int(self) -> bool {
         self.tag() == TAG_INT
     }
     #[inline(always)]
+    pub fn is_big(self) -> bool {
+        self.0 >> 47 == BIG_HI
+    }
+    #[inline(always)]
+    pub(crate) fn big_index(self) -> usize {
+        self.0 as u32 as usize
+    }
+    /// Inline integer arithmetic done on the payload shifted to the top of
+    /// the word, so the CPU's overflow flag reports a result that leaves the
+    /// 48-bit range: None then, and the caller takes the big-integer path.
+    #[inline(always)]
+    pub(crate) fn add_inline(self, o: Value) -> Option<Value> {
+        let (s, ov) = ((self.0 << 16) as i64).overflowing_add((o.0 << 16) as i64);
+        if ov {
+            None
+        } else {
+            Some(Value((TAG_INT << TAG_SHIFT) | (s as u64 >> 16)))
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn sub_inline(self, o: Value) -> Option<Value> {
+        let (s, ov) = ((self.0 << 16) as i64).overflowing_sub((o.0 << 16) as i64);
+        if ov {
+            None
+        } else {
+            Some(Value((TAG_INT << TAG_SHIFT) | (s as u64 >> 16)))
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn mul_inline(self, o: Value) -> Option<Value> {
+        let (s, ov) = ((self.0 << 16) as i64).overflowing_mul(o.as_int());
+        if ov {
+            None
+        } else {
+            Some(Value((TAG_INT << TAG_SHIFT) | (s as u64 >> 16)))
+        }
+    }
+
+    /// A float, or an inline integer as a float: the mixed-arithmetic fast path.
+    #[inline(always)]
+    pub(crate) fn fast_f64(self) -> Option<f64> {
+        if self.is_float() {
+            Some(self.as_float())
+        } else if self.is_int() {
+            Some(self.as_int() as f64)
+        } else {
+            None
+        }
+    }
+    /// Any integer, inline or big.
+    #[inline(always)]
+    pub fn is_integer(self) -> bool {
+        self.is_int() || self.is_big()
+    }
+    #[inline(always)]
     pub fn is_number(self) -> bool {
-        self.is_float() || self.is_int()
+        self.is_float() || self.is_integer()
     }
     #[inline(always)]
     pub fn is_str(self) -> bool {
@@ -170,8 +236,9 @@ impl Value {
         self.is_func() || self.is_native()
     }
 
+    /// The value of an inline integer.
     #[inline(always)]
-    pub fn as_int(self) -> i64 {
+    pub(crate) fn as_int(self) -> i64 {
         ((self.0 << 16) as i64) >> 16
     }
     #[inline(always)]
@@ -181,29 +248,6 @@ impl Value {
     #[inline(always)]
     pub fn as_index(self) -> u32 {
         self.0 as u32
-    }
-
-    /// Integer or float as f64.
-    #[inline(always)]
-    pub fn to_f64(self) -> Option<f64> {
-        if self.is_float() {
-            Some(self.as_float())
-        } else if self.is_int() {
-            Some(self.as_int() as f64)
-        } else {
-            None
-        }
-    }
-
-    /// An integer, or a float with an exact integer value inside the 48-bit range.
-    pub fn to_int(self) -> Option<i64> {
-        if self.is_int() {
-            Some(self.as_int())
-        } else if self.is_float() {
-            float_to_int(self.as_float())
-        } else {
-            None
-        }
     }
 
     pub fn as_bool(self) -> Option<bool> {
@@ -224,6 +268,8 @@ impl Value {
             TAG_PRIM => {
                 if self.is_nil() {
                     Kind::Nil
+                } else if self.is_big() {
+                    Kind::Int
                 } else {
                     Kind::Bool
                 }
@@ -248,38 +294,6 @@ impl Value {
             Kind::Thread => "thread",
         }
     }
-
-    /// Raw equality: numbers by value across subtypes, everything else by identity.
-    #[inline(always)]
-    pub fn raw_eq(self, o: Value) -> bool {
-        if self.0 == o.0 {
-            return !self.is_float() || !self.as_float().is_nan();
-        }
-        match (self.to_f64(), o.to_f64()) {
-            (Some(a), Some(b)) if !(self.is_int() && o.is_int()) => a == b,
-            _ => false,
-        }
-    }
-
-    /// Normalises a value for use as a table key: integral floats become integers.
-    #[inline(always)]
-    pub fn key_norm(self) -> Value {
-        if self.is_float() {
-            if let Some(i) = float_to_int(self.as_float()) {
-                return Value::int(i);
-            }
-        }
-        self
-    }
-}
-
-#[inline]
-pub fn float_to_int(f: f64) -> Option<i64> {
-    if f.fract() == 0.0 && f >= MIN_INT as f64 && f <= MAX_INT as f64 {
-        Some(f as i64)
-    } else {
-        None
-    }
 }
 
 impl fmt::Debug for Value {
@@ -287,6 +301,7 @@ impl fmt::Debug for Value {
         match self.kind() {
             Kind::Nil => write!(f, "nil"),
             Kind::Bool => write!(f, "{}", self.0 == Value::TRUE.0),
+            Kind::Int if self.is_big() => write!(f, "big#{}", self.big_index()),
             Kind::Int => write!(f, "{}", self.as_int()),
             Kind::Float => write!(f, "{:?}", self.as_float()),
             k => write!(f, "{k:?}#{}", self.payload() & !NCLOSURE_BIT),
@@ -321,12 +336,34 @@ mod tests {
 
     #[test]
     fn boxing_roundtrips() {
-        for i in [0, 1, -1, MAX_INT, MIN_INT, 12345678901234] {
+        for i in [0, 1, -1, (1 << 47) - 1, -(1 << 47), 12345678901234] {
+            assert!(fits_inline(i));
             assert_eq!(Value::int(i).as_int(), i);
-            assert!(Value::int(i).is_int());
+            assert!(Value::int(i).is_int() && !Value::int(i).is_big());
         }
-        assert_eq!(Value::int(MAX_INT + 1).as_int(), MIN_INT);
-        for f in [0.0, -0.0, 1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN, f64::MIN_POSITIVE] {
+        assert!(!fits_inline(1 << 47) && !fits_inline(-(1 << 47) - 1));
+        let (max, min) = ((1i64 << 47) - 1, -(1i64 << 47));
+        let v = Value::int;
+        assert_eq!(v(max - 1).add_inline(v(1)), Some(v(max)));
+        assert_eq!(v(max).add_inline(v(1)), None);
+        assert_eq!(v(min).sub_inline(v(1)), None);
+        assert_eq!(v(-5).sub_inline(v(7)), Some(v(-12)));
+        assert_eq!(v(0).sub_inline(v(min)), None);
+        assert_eq!(v(1 << 23).mul_inline(v(1 << 23)), Some(v(1 << 46)));
+        assert_eq!(v(1 << 24).mul_inline(v(1 << 23)), None);
+        assert_eq!(v(-(1 << 24)).mul_inline(v(1 << 23)), Some(v(min)));
+        assert_eq!(v(-3).mul_inline(v(5)), Some(v(-15)));
+        assert!(!Value::NIL.is_big() && !Value::TRUE.is_big() && !Value::FALSE.is_big());
+        for f in [
+            0.0,
+            -0.0,
+            1.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+            f64::MIN_POSITIVE,
+        ] {
             let v = Value::float(f);
             assert!(v.is_float());
             if f.is_nan() {
@@ -337,10 +374,6 @@ mod tests {
         }
         assert!(Value::NIL.is_falsy() && Value::FALSE.is_falsy() && Value::TRUE.truthy());
         assert!(Value::int(0).truthy());
-        assert!(Value::int(1).raw_eq(Value::float(1.0)));
-        assert!(!Value::float(f64::NAN).raw_eq(Value::float(f64::NAN)));
-        assert_eq!(Value::float(2.0).key_norm(), Value::int(2));
-        assert_eq!(Value::float(-0.0).key_norm(), Value::int(0));
         assert_eq!(std::mem::size_of::<Value>(), 8);
     }
 }

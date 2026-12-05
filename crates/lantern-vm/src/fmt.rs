@@ -1,6 +1,7 @@
 //! Number to text, per the dialect: integral floats print every digit plus
 //! `.0`, other floats print the shortest round-trip decimal, never an exponent.
 
+use crate::ints::Ints;
 use crate::value::Value;
 
 pub fn fmt_float(f: f64, out: &mut Vec<u8>) {
@@ -36,10 +37,11 @@ pub fn fmt_int(i: i64, out: &mut Vec<u8>) {
     out.extend_from_slice(&buf[p..]);
 }
 
-/// Appends the text of a number; false if `v` is not a number.
-pub fn fmt_number(v: Value, out: &mut Vec<u8>) -> bool {
-    if v.is_int() {
-        fmt_int(v.as_int(), out);
+/// Appends the text of a number; false if `v` is not a number. `ints`
+/// resolves big integers.
+pub fn fmt_number(v: Value, ints: &Ints, out: &mut Vec<u8>) -> bool {
+    if let Some(i) = ints.get(v) {
+        fmt_int(i, out);
         true
     } else if v.is_float() {
         fmt_float(v.as_float(), out);

@@ -68,21 +68,43 @@ fn group(k: Value) -> u8 {
     }
 }
 
-fn content_cmp(a: Value, b: Value) -> std::cmp::Ordering {
-    fn sub(v: Value) -> (u8, f64) {
+/// Order within group 1: integers by value, then false, true, then floats.
+/// `ints` resolves big integers.
+fn content_cmp(a: Value, b: Value, ints: &[i64]) -> std::cmp::Ordering {
+    if a.is_int() && b.is_int() {
+        return a.as_int().cmp(&b.as_int());
+    }
+    fn sub(v: Value, ints: &[i64]) -> (u8, i64, f64) {
         if v.is_int() {
-            (0, v.as_int() as f64)
+            (0, v.as_int(), 0.0)
+        } else if v.is_big() {
+            (0, ints[v.big_index()], 0.0)
         } else if v == Value::FALSE {
-            (1, 0.0)
+            (1, 0, 0.0)
         } else if v == Value::TRUE {
-            (2, 0.0)
+            (2, 0, 0.0)
         } else {
-            (3, v.as_float())
+            (3, 0, v.as_float())
         }
     }
-    let (ga, xa) = sub(a);
-    let (gb, xb) = sub(b);
-    ga.cmp(&gb).then(xa.partial_cmp(&xb).unwrap_or(std::cmp::Ordering::Equal))
+    let (ga, ia, xa) = sub(a, ints);
+    let (gb, ib, xb) = sub(b, ints);
+    ga.cmp(&gb).then(ia.cmp(&ib)).then(xa.partial_cmp(&xb).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// Integral floats within the inline range become integers. Callers
+/// normalise every other integral float first (`Ints::key_norm`), since big
+/// integers need the VM's table.
+#[inline]
+fn norm_inline(k: Value) -> Value {
+    if k.is_float() {
+        let f = k.as_float();
+        let i = f as i64;
+        if i as f64 == f && crate::value::fits_inline(i) {
+            return Value::int(i);
+        }
+    }
+    k
 }
 
 impl Default for Table {
@@ -199,7 +221,7 @@ impl Table {
             return self.get_int(k.as_int());
         }
         if k.is_float() {
-            let n = k.key_norm();
+            let n = norm_inline(k);
             if n.is_int() {
                 return self.get_int(n.as_int());
             }
@@ -217,6 +239,7 @@ impl Table {
         if !self.has_content {
             return Value::NIL;
         }
+        debug_assert!(crate::value::fits_inline(i), "big integer keys go through get");
         self.get_hash(Value::int(i))
     }
 
@@ -280,7 +303,7 @@ impl Table {
             if f.is_nan() {
                 return Err(KeyError::NaN);
             }
-            let n = k.key_norm();
+            let n = norm_inline(k);
             if n.is_int() {
                 return Ok(self.set_int(n.as_int(), v));
             }
@@ -316,6 +339,7 @@ impl Table {
             }
             return grew;
         }
+        debug_assert!(crate::value::fits_inline(i), "big integer keys go through set");
         self.set_hash(Value::int(i), v)
     }
 
@@ -403,7 +427,8 @@ impl Table {
                 self.mm_absent.set(0);
             }
             1 => {
-                if self.has_content && content_cmp(self.last_content, k).is_ge() {
+                // Big integers need the VM's table to order; assume unsorted.
+                if self.has_content && (k.is_big() || self.last_content.is_big() || content_cmp(self.last_content, k, &[]).is_ge()) {
                     self.content_sorted = false;
                 }
                 self.has_content = true;
@@ -470,13 +495,13 @@ impl Table {
     // ---- iteration ----
 
     #[inline(always)]
-    fn ensure_order(&mut self) {
+    fn ensure_order(&mut self, ints: &[i64]) {
         if self.order_state == Order::Dirty {
-            self.build_order();
+            self.build_order(ints);
         }
     }
 
-    fn build_order(&mut self) {
+    fn build_order(&mut self, ints: &[i64]) {
         let entry_order = if self.has_content {
             !self.has_str && !self.has_ident && self.content_sorted
         } else {
@@ -496,7 +521,7 @@ impl Table {
         order.sort_by(|&x, &y| {
             let (kx, ky) = (keys[x as usize], keys[y as usize]);
             let (gx, gy) = (group(kx), group(ky));
-            gx.cmp(&gy).then_with(|| if gx == 1 { content_cmp(kx, ky) } else { x.cmp(&y) })
+            gx.cmp(&gy).then_with(|| if gx == 1 { content_cmp(kx, ky, ints) } else { x.cmp(&y) })
         });
         let mut rank = vec![0u32; order.len()];
         for (pos, &e) in order.iter().enumerate() {
@@ -518,8 +543,8 @@ impl Table {
 
     /// Hash-part traversal from iteration position `pos`: (position, key, value).
     #[inline]
-    fn next_from(&mut self, mut pos: usize) -> Option<(usize, Value, Value)> {
-        self.ensure_order();
+    fn next_from(&mut self, mut pos: usize, ints: &[i64]) -> Option<(usize, Value, Value)> {
+        self.ensure_order(ints);
         while pos < self.keys.len() {
             let e = self.entry_at(pos);
             let (k, v) = (self.keys[e], self.vals[e]);
@@ -532,19 +557,19 @@ impl Table {
     }
 
     /// The entry after `k`, plus its hash-part position if it is in the hash part.
-    fn next_pos(&mut self, k: Value) -> Result<Option<(Option<usize>, Value, Value)>, ()> {
+    fn next_pos(&mut self, k: Value, ints: &[i64]) -> Result<Option<(Option<usize>, Value, Value)>, ()> {
         let mut apos = 0usize;
         if !k.is_nil() {
-            let k = k.key_norm();
+            let k = norm_inline(k);
             let in_array = k.is_int() && k.as_int() >= 1 && (k.as_int() as u64) <= self.arr.len() as u64;
             if in_array {
                 apos = k.as_int() as usize;
             } else {
                 match self.find(k) {
                     Some(e) => {
-                        self.ensure_order();
+                        self.ensure_order(ints);
                         let pos = if self.order_state == Order::Built { self.rank[e] as usize } else { e };
-                        return Ok(self.next_from(pos + 1).map(|(p, k, v)| (Some(p), k, v)));
+                        return Ok(self.next_from(pos + 1, ints).map(|(p, k, v)| (Some(p), k, v)));
                     }
                     // An integer key popped off the array part while traversing.
                     None if k.is_int() && k.as_int() >= 1 => apos = usize::MAX,
@@ -559,12 +584,14 @@ impl Table {
             }
             apos += 1;
         }
-        Ok(self.next_from(0).map(|(p, k, v)| (Some(p), k, v)))
+        Ok(self.next_from(0, ints).map(|(p, k, v)| (Some(p), k, v)))
     }
 
     /// The entry after `k` in iteration order. Err if `k` is not a key of the table.
-    pub fn next(&mut self, k: Value) -> Result<Option<(Value, Value)>, ()> {
-        Ok(self.next_pos(k)?.map(|(_, k, v)| (k, v)))
+    /// The entry after `k` in canonical order; `k` must be normalised and
+    /// `ints` is the VM's big-integer table.
+    pub fn next(&mut self, k: Value, ints: &[i64]) -> Result<Option<(Value, Value)>, ()> {
+        Ok(self.next_pos(k, ints)?.map(|(_, k, v)| (k, v)))
     }
 
     /// `next` for a traversal loop: `hint` remembers the hash position of the
@@ -572,18 +599,18 @@ impl Table {
     /// trusted only if the key at that position is `k`, which also makes it
     /// right after the order was rebuilt.
     #[inline]
-    pub fn next_hinted(&mut self, k: Value, hint: &Cell<u32>) -> Result<Option<(Value, Value)>, ()> {
+    pub fn next_hinted(&mut self, k: Value, hint: &Cell<u32>, ints: &[i64]) -> Result<Option<(Value, Value)>, ()> {
         let h = hint.get() as usize;
         if h != 0 {
-            self.ensure_order();
+            self.ensure_order(ints);
             let pos = h - 1;
             if pos < self.keys.len() && self.keys[self.entry_at(pos)] == k {
-                let r = self.next_from(pos + 1);
+                let r = self.next_from(pos + 1, ints);
                 hint.set(r.map_or(0, |(p, _, _)| p as u32 + 1));
                 return Ok(r.map(|(_, k, v)| (k, v)));
             }
         }
-        let r = self.next_pos(k)?;
+        let r = self.next_pos(k, ints)?;
         hint.set(match r {
             Some((Some(p), _, _)) => p as u32 + 1,
             _ => 0,
@@ -592,10 +619,10 @@ impl Table {
     }
 
     /// Every (key, value) in iteration order.
-    pub fn entries(&mut self) -> Vec<(Value, Value)> {
+    pub fn entries(&mut self, ints: &[i64]) -> Vec<(Value, Value)> {
         let mut out = Vec::new();
         let mut k = Value::NIL;
-        while let Ok(Some((nk, v))) = self.next(k) {
+        while let Ok(Some((nk, v))) = self.next(k, ints) {
             out.push((nk, v));
             k = nk;
         }
@@ -622,7 +649,7 @@ mod tests {
     use super::*;
 
     fn keys(t: &mut Table) -> Vec<Value> {
-        t.entries().into_iter().map(|(k, _)| k).collect()
+        t.entries(&[]).into_iter().map(|(k, _)| k).collect()
     }
 
     #[test]
@@ -663,7 +690,7 @@ mod tests {
         }
         let mut seen = 0;
         let mut k = Value::NIL;
-        while let Ok(Some((nk, _))) = t.next(k) {
+        while let Ok(Some((nk, _))) = t.next(k, &[]) {
             t.set(nk, Value::NIL).unwrap();
             seen += 1;
             k = nk;
@@ -700,6 +727,6 @@ mod tests {
         for i in 0..1000 {
             assert_eq!(t.get(Value::int(i * 7919)), Value::int(i));
         }
-        assert_eq!(t.entries().len(), 1000);
+        assert_eq!(t.entries(&[]).len(), 1000);
     }
 }

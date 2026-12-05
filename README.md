@@ -33,20 +33,20 @@ wip/                      SOWs in flight (empty = nothing in flight)
 
 **Pipeline.** Source is parsed into a tree (`parser.rs`, precedence climbing, nesting capped at 200), compiled in one pass to 32-bit register instructions (`compiler.rs`, `opcode.rs`), linked into a VM (constants resolved, every operand checked by `verify` in `vm.rs`), and run by one dispatch loop (`exec.rs`). `lantern --dis file.lua` prints the bytecode.
 
-**Values** (`value.rs`) are NaN-boxed 8-byte words: floats are raw bits; nil, booleans, 48-bit integers, strings, tables, closures, natives and coroutines are tagged. Integers wrap at 48 bits. Strings are interned for the life of the VM (`strings.rs`), so equality is an integer compare. Tables (`table.rs`) have an array part for 1..n, whose last element is never nil so `#t` is always a border, and an insertion-ordered hash part. Iteration order is canonical: array part, string keys in insertion order, numbers and booleans sorted, then identity keys in insertion order. Field reads and writes with constant keys, and `pairs` steps, use a per-instruction cache.
+**Values** (`value.rs`) are NaN-boxed 8-byte words: floats are raw bits; nil, booleans, integers, strings, tables, closures, natives and coroutines are tagged. Integers are 64-bit and wrap as in Lua 5.4. Those within ±2^47 live in the word; larger ones are "big": an index into a per-VM table (`ints.rs`) that holds each distinct value once, so equality stays a bit compare. An integer that fits in the word is never big. Integer–float comparisons are exact, and an integral float in i64 range is the same table key as its integer. Strings are interned for the life of the VM (`strings.rs`), so equality is an integer compare. Tables (`table.rs`) have an array part for 1..n, whose last element is never nil so `#t` is always a border, and an insertion-ordered hash part. Iteration order is canonical: array part, string keys in insertion order, numbers and booleans sorted, then identity keys in insertion order. Field reads and writes with constant keys, and `pairs` steps, use a per-instruction cache.
 
 **Execution.** Script calls push frames in the same loop; natives are Rust functions `fn(&mut Vm<H>, Args) -> Result<(), Error>`. `pcall` is a protected frame, not a nested loop. Metamethods, sort comparators and host calls re-enter the VM; re-entry is bounded by depth (200) and by 512 KiB of host stack. Coroutines (`vm.rs`) swap the live stack, frames and open upvalues; open upvalues belong to their thread and survive switches. Yielding across a native boundary raises `attempt to yield across a native-call boundary`. A native can suspend the running coroutine with `Vm::request_yield`, which is how a host offers synchronous-looking async calls.
 
 **Limits** (`Limits` in `vm.rs`): `fuel` instructions (default 10 000 000, decremented per instruction and checked at back-edges and calls), `max_call_depth` frames per thread (default 256), `max_memory` bytes (default 0, unlimited). Natives charge fuel for their own work: pattern-matcher steps, sort comparisons, bytes built, values copied by varargs and `table.unpack`. Fuel exhaustion can be caught by `pcall` but the budget stays spent, so a script can never escape it; only `Vm::refuel` restores it. Every failed top-level run unwinds completely.
 
-**Garbage collection** (`gc.rs`, `heap.rs`) is stop-the-world mark and sweep over per-kind arenas with alive and mark bitmaps and LIFO free lists, so slot reuse is deterministic. It runs only at safe points (table and closure creation, concatenation, after native calls) when live objects pass twice the count after the last collection. Natives may hold values in Rust locals until they return; hosts keep values across calls with `Vm::pin`. Strings are never collected.
+**Garbage collection** (`gc.rs`, `heap.rs`) is stop-the-world mark and sweep over per-kind arenas with alive and mark bitmaps and LIFO free lists, so slot reuse is deterministic. It runs only at safe points (table and closure creation, concatenation, after native calls) when live objects pass twice the count after the last collection. Natives may hold values in Rust locals until they return; hosts keep values across calls with `Vm::pin`. Strings and big integers are never collected; both count against `max_memory`.
 
 **Standard library** (`stdlib/`), installed by `Vm::open_stdlib`:
 
 | Namespace | Members |
 |---|---|
 | globals | `print ipairs pairs select type tostring tonumber pcall error assert setmetatable getmetatable rawget rawset rawequal` |
-| `math` | `random randomseed sin cos atan atan2 abs sqrt floor ceil min max log deg rad pi huge` |
+| `math` | `random randomseed sin cos atan atan2 abs sqrt floor ceil min max log deg rad pi huge maxinteger mininteger` |
 | `string` | `format sub len rep byte char upper lower find match gsub gmatch reverse` |
 | `table` | `insert remove sort concat pack unpack` |
 | `coroutine` | `create resume yield status wrap isyieldable running` |
@@ -55,13 +55,13 @@ Everything else is absent on purpose: no `io`, `os`, `debug`, `load`, `require`,
 
 **Dialect.** Lua 5.4 syntax and semantics, except:
 - Removed: `//`, bitwise operators, `goto`, local attributes, hex floats, `\u{}` escapes, string-number coercion.
-- Integers are 48-bit. Floats print every digit and never an exponent: `1e20` prints `100000000000000000000.0`, `0/0` prints `NaN`.
+- Floats print every digit and never an exponent: `1e20` prints `100000000000000000000.0`, `0/0` prints `NaN`.
 - `math.random` is xorshift64 (13, 7, 17), seeded 12345, with the spec's exact formulas, so streams reproduce.
 - Tables, functions and threads print as `table: 0x<slot>`; natives as `function: native#<n>`.
 - Reversed [K] absences: varargs (`...`, `select`, `table.pack`, `table.unpack`) and `table.concat` behave as in Lua 5.4. The main chunk is a vararg function; `lantern script.lua a b` passes `a`, `b` as `...`.
 - Kept exceptions to Lua 5.4: any primary expression may take suffixes (`"x":upper()`), only LF counts as a line break, and `coroutine.running()` returns `nil, true` on the main thread.
 
-**Host API** (`crates/lantern/src/lib.rs` re-exports `lantern-vm`): `Vm::new(limits, host_state)`, `open_stdlib`, `exec`, `load`, `call`, `resume`, `register` and `native_closure` for natives, `get_global`/`set_global`, table and string helpers, `pin`, `collect`, `gc_counts`, `memory_used`, `memory_peak`, `refuel`, `fuel_left`, RNG state get/set. Errors carry a kind (`Runtime`, `Syntax`, `Fuel`, `StackOverflow`, `Memory`), the script's error value and a rendered `chunk:line: message`.
+**Host API** (`crates/lantern/src/lib.rs` re-exports `lantern-vm`): `Vm::new(limits, host_state)`, `open_stdlib`, `exec`, `load`, `call`, `resume`, `register` and `native_closure` for natives, `get_global`/`set_global`, table and string helpers, `int`, `to_int`, `to_number`, `number` and `raw_equal` for numbers (integers are made through the VM, which holds the big ones), `pin`, `collect`, `gc_counts`, `memory_used`, `memory_peak`, `refuel`, `fuel_left`, RNG state get/set. Errors carry a kind (`Runtime`, `Syntax`, `Fuel`, `StackOverflow`, `Memory`), the script's error value and a rendered `chunk:line: message`.
 
 **Tests.** `cargo test` runs unit tests in each crate, `crates/lantern/tests/host.rs` (limits, fuel, GC, determinism, natives, host yields) and `crates/lantern/tests/conformance.rs`, which runs every `tests/lua/*.lua` script. Scripts check themselves with `assert` and end by printing `<name> ok`. Scripts not starting with `-- lantern-only` must also pass under the reference `lua5.4` when it is installed.
 

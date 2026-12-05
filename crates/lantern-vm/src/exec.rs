@@ -7,6 +7,13 @@ use crate::value::*;
 use crate::vm::{Arith, Outcome, Vm};
 use lantern_compiler::opcode::*;
 
+/// Marks the iteration count of an integer loop whose indices may leave the
+/// inline range; such loops step through `for_step_big`. The marked count
+/// reads as a negative float, so the collector never takes it for a reference.
+const SLOW_LOOP: u64 = 1 << 63;
+/// Counts stay below this, so a count never spells a tag either way.
+const MAX_COUNT: u64 = 1 << 62;
+
 mod ops {
     use lantern_compiler::opcode::Op;
     pub const MOVE: u8 = Op::Move as u8;
@@ -85,16 +92,18 @@ impl<H> Vm<H> {
     pub(crate) fn run(&mut self, entry: usize) -> Result<Outcome, Error> {
         let _ = entry;
         let mut proto: *const LProto;
-        let mut code: *const u32;
         let mut k: *const Value;
-        let mut ic: *const std::cell::Cell<u32>;
+        // Byte offset from an instruction to its inline cache slot, so the
+        // slot comes from `ip` without recovering the index.
+        let mut icd: isize;
         let mut upv: *const *mut Upval;
         let mut base: usize;
-        let mut pc: usize;
+        // The next instruction; a pointer rather than an index so dispatch
+        // needs one register for it, not two.
+        let mut ip: *const u32;
         let mut stack: *mut Value;
         // `stack + base`: the current frame's registers.
         let mut regs: *mut Value;
-        let mut fuel = self.fuel;
 
         // SAFETY (whole loop): every prototype was checked by `verify` at load, so
         // each register operand is below its `max_stack`, each constant index is in
@@ -111,11 +120,11 @@ impl<H> Vm<H> {
                     let f = self.frames.last().unwrap_unchecked();
                     proto = f.proto;
                     base = f.base;
-                    pc = f.pc;
                     let p = &*proto;
-                    code = p.code.as_ptr();
+                    let code = p.code.as_ptr();
+                    ip = code.add(f.pc);
                     k = p.k.as_ptr();
-                    ic = p.ic.as_ptr();
+                    icd = p.ic.as_ptr() as isize - code as isize;
                     upv = f.upv;
                     stack = self.stack.as_mut_ptr();
                     regs = stack.add(base);
@@ -124,15 +133,14 @@ impl<H> Vm<H> {
             macro_rules! savepc {
                 () => {{
                     let n = self.frames.len();
-                    self.frames.get_unchecked_mut(n - 1).pc = pc;
-                    self.fuel = fuel;
+                    self.frames.get_unchecked_mut(n - 1).pc =
+                        ip.offset_from((*proto).code.as_ptr()) as usize;
                 }};
             }
             macro_rules! reload {
                 () => {{
                     stack = self.stack.as_mut_ptr();
                     regs = stack.add(base);
-                    fuel = self.fuel;
                 }};
             }
             macro_rules! protect {
@@ -143,9 +151,27 @@ impl<H> Vm<H> {
                     r?
                 }};
             }
+            // `protect!` for rare paths. The hint keeps LLVM's block frequencies
+            // honest, so registers go to the dispatch state rather than to
+            // values live across these calls.
+            macro_rules! slow {
+                ($e:expr) => {{
+                    std::hint::cold_path();
+                    protect!($e)
+                }};
+            }
             macro_rules! r {
                 ($i:expr) => {
                     *regs.add($i)
+                };
+            }
+            // The cache slot of the instruction being executed.
+            macro_rules! icache {
+                () => {
+                    &*(*proto)
+                        .ic
+                        .as_ptr()
+                        .with_addr(ip.addr().wrapping_add_signed(icd - 4))
                 };
             }
             macro_rules! kst {
@@ -155,7 +181,7 @@ impl<H> Vm<H> {
             }
             macro_rules! check_fuel {
                 () => {
-                    if fuel < 0 {
+                    if self.fuel < 0 {
                         savepc!();
                         return Err(self.fuel_error());
                     }
@@ -166,10 +192,10 @@ impl<H> Vm<H> {
                     // The verifier guarantees a Jmp follows every test; take it
                     // here rather than through another dispatch.
                     if $res != (c($i) != 0) {
-                        pc += 1;
+                        ip = ip.add(1);
                     } else {
-                        let off = sj(*code.add(pc));
-                        pc = (pc as isize + 1 + off as isize) as usize;
+                        let off = sj(*ip);
+                        ip = ip.offset(1 + off as isize);
                         if off < 0 {
                             check_fuel!();
                         }
@@ -187,16 +213,19 @@ impl<H> Vm<H> {
                 };
             }
             macro_rules! arith {
-                ($a:expr, $x:expr, $y:expr, $op:ident, $int:expr, $flt:expr, $rb:expr, $rc:expr) => {{
+                ($a:expr, $x:expr, $y:expr, $op:ident, $inl:expr, $flt:expr, $rb:expr, $rc:expr) => {{
                     let (x, y): (Value, Value) = ($x, $y);
-                    if x.is_int() && y.is_int() {
-                        r!($a) = Value::int($int(x.as_int(), y.as_int()));
+                    // Inline results come straight back; an overflow, like big
+                    // integers and metamethods, takes the one slow path below.
+                    let inl = if x.is_int() && y.is_int() { $inl(x, y) } else { None };
+                    if let Some(v) = inl {
+                        r!($a) = v;
                     } else if x.is_float() && y.is_float() {
                         r!($a) = Value::float_arith($flt(x.as_float(), y.as_float()));
-                    } else if let (Some(fx), Some(fy)) = (x.to_f64(), y.to_f64()) {
+                    } else if let (true, Some(fx), Some(fy)) = (x.is_float() || y.is_float(), x.fast_f64(), y.fast_f64()) {
                         r!($a) = Value::float_arith($flt(fx, fy));
                     } else {
-                        let v = protect!(self.arith_meta(Arith::$op, x, y, ($rb, $rc)));
+                        let v = slow!(self.arith_meta(Arith::$op, x, y, ($rb, $rc)));
                         r!($a) = v;
                     }
                 }};
@@ -204,10 +233,10 @@ impl<H> Vm<H> {
             macro_rules! farith {
                 ($a:expr, $x:expr, $y:expr, $op:ident, $flt:expr, $rb:expr, $rc:expr) => {{
                     let (x, y): (Value, Value) = ($x, $y);
-                    if let (Some(fx), Some(fy)) = (x.to_f64(), y.to_f64()) {
+                    if let (Some(fx), Some(fy)) = (x.fast_f64(), y.fast_f64()) {
                         r!($a) = Value::float($flt(fx, fy));
                     } else {
-                        let v = protect!(self.arith_meta(Arith::$op, x, y, ($rb, $rc)));
+                        let v = slow!(self.arith_meta(Arith::$op, x, y, ($rb, $rc)));
                         r!($a) = v;
                     }
                 }};
@@ -219,11 +248,11 @@ impl<H> Vm<H> {
                         let (p, q) = (x.as_int(), y.as_int());
                         let m = p % q;
                         r!($a) = Value::int(if m != 0 && (m ^ q) < 0 { m + q } else { m });
-                    } else if let (false, Some(fx), Some(fy)) = (x.is_int() && y.is_int(), x.to_f64(), y.to_f64()) {
+                    } else if let (false, Some(fx), Some(fy)) = (x.is_int() && y.is_int(), x.fast_f64(), y.fast_f64()) {
                         // Integer `% 0` falls through to raise in `arith_meta`.
                         r!($a) = Value::float(crate::vm::fmod_floor(fx, fy));
                     } else {
-                        let v = protect!(self.arith_meta(Arith::Mod, x, y, ($rb, $rc)));
+                        let v = slow!(self.arith_meta(Arith::Mod, x, y, ($rb, $rc)));
                         r!($a) = v;
                     }
                 }};
@@ -248,7 +277,6 @@ impl<H> Vm<H> {
                     std::ptr::copy(stack.add(src), stack.add(dest), n);
                     self.finish_results(f.ret, total, f.nresults);
                     if f.flags & F_FRESH != 0 {
-                        self.fuel = fuel;
                         return Ok(Outcome::Return);
                     }
                     load_frame!();
@@ -257,9 +285,9 @@ impl<H> Vm<H> {
 
             load_frame!();
             loop {
-                let i = *code.add(pc);
-                pc += 1;
-                fuel -= 1;
+                let i = *ip;
+                ip = ip.add(1);
+                self.fuel -= 1;
                 let a = a(i);
                 match op(i) {
                     ops::MOVE => r!(a) = r!(b(i)),
@@ -274,22 +302,22 @@ impl<H> Vm<H> {
                     ops::LOADFALSE => r!(a) = Value::FALSE,
                     ops::LOADFALSESKIP => {
                         r!(a) = Value::FALSE;
-                        pc += 1;
+                        ip = ip.add(1);
                     }
                     ops::GETUPVAL => r!(a) = *(**upv.add(b(i))).v,
                     ops::SETUPVAL => *(**upv.add(b(i))).v = r!(a),
                     ops::GETGLOBAL => {
                         let key = kst!(bx(i));
                         let g = self.heap.tables.items.get_unchecked(self.globals as usize);
-                        r!(a) = g.get_str_cached(key, &*ic.add(pc - 1));
+                        r!(a) = g.get_str_cached(key, icache!());
                     }
                     ops::SETGLOBAL => {
                         let key = kst!(bx(i));
                         let v = r!(a);
                         let gid = self.globals;
                         let g = self.heap.tables.items.get_unchecked_mut(gid as usize);
-                        if !g.set_str_existing(key, v, &*ic.add(pc - 1)) && g.set_hash(key, v) {
-                            protect!(self.table_grew(Value::table(gid)));
+                        if !g.set_str_existing(key, v, icache!()) && g.set_hash(key, v) {
+                            slow!(self.table_grew(Value::table(gid)));
                         }
                     }
                     ops::GETFIELD => {
@@ -297,19 +325,20 @@ impl<H> Vm<H> {
                         let key = kst!(c(i));
                         if t.is_table() {
                             let tb = &self.heap.tables.items[t.as_index() as usize];
-                            let v = tb.get_str_cached(key, &*ic.add(pc - 1));
+                            let v = tb.get_str_cached(key, icache!());
                             if !v.is_nil() || tb.meta.is_nil() {
                                 r!(a) = v;
                                 continue;
                             }
                         }
-                        let v = protect!(self.index_meta(t, key, Some(b(i))));
+                        let v = slow!(self.index_meta(t, key, Some(b(i))));
                         r!(a) = v;
                     }
                     ops::GETTABLE => {
                         let t = r!(b(i));
                         let key = r!(c(i));
-                        if t.is_table() {
+                        // Floats take the slow path, which normalises them as keys.
+                        if t.is_table() && (key.is_int() || !key.is_float()) {
                             let tb = &self.heap.tables.items[t.as_index() as usize];
                             let v = if key.is_int() { tb.get_int(key.as_int()) } else { tb.get(key) };
                             if !v.is_nil() || tb.meta.is_nil() {
@@ -317,7 +346,7 @@ impl<H> Vm<H> {
                                 continue;
                             }
                         }
-                        let v = protect!(self.index_meta(t, key, Some(b(i))));
+                        let v = slow!(self.index_meta(t, key, Some(b(i))));
                         r!(a) = v;
                     }
                     ops::GETINDEX => {
@@ -331,7 +360,7 @@ impl<H> Vm<H> {
                                 continue;
                             }
                         }
-                        let v = protect!(self.index_meta(t, Value::int(n), Some(b(i))));
+                        let v = slow!(self.index_meta(t, Value::int(n), Some(b(i))));
                         r!(a) = v;
                     }
                     ops::SETFIELD => {
@@ -340,29 +369,29 @@ impl<H> Vm<H> {
                         let v = r!(c(i));
                         if t.is_table() {
                             let tb = &mut self.heap.tables.items[t.as_index() as usize];
-                            if tb.set_str_existing(key, v, &*ic.add(pc - 1)) {
+                            if tb.set_str_existing(key, v, icache!()) {
                                 continue;
                             }
                             if tb.meta.is_nil() {
                                 if tb.set_hash(key, v) {
-                                    protect!(self.table_grew(t));
+                                    slow!(self.table_grew(t));
                                 }
                                 continue;
                             }
                         }
-                        protect!(self.newindex_meta(t, key, v, Some(a)));
+                        slow!(self.newindex_meta(t, key, v, Some(a)));
                     }
                     ops::SETTABLE | ops::SETINDEX => {
                         let t = r!(a);
                         let key = if op(i) == ops::SETTABLE { r!(b(i)) } else { Value::int(b(i) as i64) };
                         let v = r!(c(i));
-                        if t.is_table() {
+                        if t.is_table() && (key.is_int() || !key.is_float()) {
                             let tb = &mut self.heap.tables.items[t.as_index() as usize];
                             if tb.meta.is_nil() {
                                 let res = if key.is_int() { Ok(tb.set_int(key.as_int(), v)) } else { tb.set(key, v) };
                                 match res {
                                     Ok(false) => {}
-                                    Ok(true) => protect!(self.table_grew(t)),
+                                    Ok(true) => slow!(self.table_grew(t)),
                                     Err(e) => {
                                         savepc!();
                                         let msg = if e == KeyError::Nil { "index is nil" } else { "index is NaN" };
@@ -372,7 +401,7 @@ impl<H> Vm<H> {
                                 continue;
                             }
                         }
-                        protect!(self.newindex_meta(t, key, v, Some(a)));
+                        slow!(self.newindex_meta(t, key, v, Some(a)));
                     }
                     ops::SELF => {
                         let obj = r!(b(i));
@@ -380,7 +409,7 @@ impl<H> Vm<H> {
                         r!(a + 1) = obj;
                         if obj.is_table() {
                             let tb = &self.heap.tables.items[obj.as_index() as usize];
-                            let v = tb.get_str_cached(key, &*ic.add(pc - 1));
+                            let v = tb.get_str_cached(key, icache!());
                             if !v.is_nil() || tb.meta.is_nil() {
                                 r!(a) = v;
                                 continue;
@@ -388,11 +417,11 @@ impl<H> Vm<H> {
                         } else if obj.is_str() && self.string_meta.is_table() {
                             let h = self.mt_get(self.string_meta, crate::vm::Mm::Index);
                             if h.is_table() {
-                                r!(a) = self.heap.tables.items[h.as_index() as usize].get_str_cached(key, &*ic.add(pc - 1));
+                                r!(a) = self.heap.tables.items[h.as_index() as usize].get_str_cached(key, icache!());
                                 continue;
                             }
                         }
-                        let v = protect!(self.index_meta(obj, key, Some(b(i))));
+                        let v = slow!(self.index_meta(obj, key, Some(b(i))));
                         r!(a) = v;
                     }
                     ops::NEWTABLE => {
@@ -405,8 +434,8 @@ impl<H> Vm<H> {
                     }
                     ops::SETLIST => {
                         let n = if b(i) != 0 { b(i) } else { self.top - (base + a) - 1 };
-                        let start = *code.add(pc) as i64;
-                        pc += 1;
+                        let start = *ip as i64;
+                        ip = ip.add(1);
                         let t = r!(a);
                         let tb = &mut self.heap.tables.items[t.as_index() as usize];
                         let mut grew = false;
@@ -414,41 +443,43 @@ impl<H> Vm<H> {
                             grew |= tb.set_int(start + j as i64, r!(a + j));
                         }
                         if grew {
-                            protect!(self.table_grew(t));
+                            slow!(self.table_grew(t));
                         }
                     }
-                    ops::ADD => arith!(a, r!(b(i)), r!(c(i)), Add, i64::wrapping_add, |x: f64, y: f64| x + y, Some(b(i)), Some(c(i))),
-                    ops::SUB => arith!(a, r!(b(i)), r!(c(i)), Sub, i64::wrapping_sub, |x: f64, y: f64| x - y, Some(b(i)), Some(c(i))),
-                    ops::MUL => arith!(a, r!(b(i)), r!(c(i)), Mul, i64::wrapping_mul, |x: f64, y: f64| x * y, Some(b(i)), Some(c(i))),
+                    ops::ADD => arith!(a, r!(b(i)), r!(c(i)), Add, Value::add_inline, |x: f64, y: f64| x + y, Some(b(i)), Some(c(i))),
+                    ops::SUB => arith!(a, r!(b(i)), r!(c(i)), Sub, Value::sub_inline, |x: f64, y: f64| x - y, Some(b(i)), Some(c(i))),
+                    ops::MUL => arith!(a, r!(b(i)), r!(c(i)), Mul, Value::mul_inline, |x: f64, y: f64| x * y, Some(b(i)), Some(c(i))),
                     ops::DIV => farith!(a, r!(b(i)), r!(c(i)), Div, |x: f64, y: f64| x / y, Some(b(i)), Some(c(i))),
                     ops::POW => farith!(a, r!(b(i)), r!(c(i)), Pow, f64::powf, Some(b(i)), Some(c(i))),
                     ops::MOD => modop!(a, r!(b(i)), r!(c(i)), Some(b(i)), Some(c(i))),
-                    ops::ADDK => arith!(a, r!(b(i)), kst!(c(i)), Add, i64::wrapping_add, |x: f64, y: f64| x + y, Some(b(i)), None),
-                    ops::SUBK => arith!(a, r!(b(i)), kst!(c(i)), Sub, i64::wrapping_sub, |x: f64, y: f64| x - y, Some(b(i)), None),
-                    ops::MULK => arith!(a, r!(b(i)), kst!(c(i)), Mul, i64::wrapping_mul, |x: f64, y: f64| x * y, Some(b(i)), None),
+                    ops::ADDK => arith!(a, r!(b(i)), kst!(c(i)), Add, Value::add_inline, |x: f64, y: f64| x + y, Some(b(i)), None),
+                    ops::SUBK => arith!(a, r!(b(i)), kst!(c(i)), Sub, Value::sub_inline, |x: f64, y: f64| x - y, Some(b(i)), None),
+                    ops::MULK => arith!(a, r!(b(i)), kst!(c(i)), Mul, Value::mul_inline, |x: f64, y: f64| x * y, Some(b(i)), None),
                     ops::DIVK => farith!(a, r!(b(i)), kst!(c(i)), Div, |x: f64, y: f64| x / y, Some(b(i)), None),
                     ops::POWK => farith!(a, r!(b(i)), kst!(c(i)), Pow, f64::powf, Some(b(i)), None),
                     ops::MODK => modop!(a, r!(b(i)), kst!(c(i)), Some(b(i)), None),
                     ops::ADDI => {
                         let x = r!(b(i));
                         let imm = sc(i);
-                        if x.is_int() {
-                            r!(a) = Value::int(x.as_int().wrapping_add(imm));
+                        let inl = if x.is_int() { x.add_inline(Value::int(imm)) } else { None };
+                        if let Some(v) = inl {
+                            r!(a) = v;
                         } else if x.is_float() {
                             r!(a) = Value::float(x.as_float() + imm as f64);
                         } else {
-                            let v = protect!(self.arith_meta(Arith::Add, x, Value::int(imm), (Some(b(i)), None)));
+                            let v = slow!(self.arith_meta(Arith::Add, x, Value::int(imm), (Some(b(i)), None)));
                             r!(a) = v;
                         }
                     }
                     ops::UNM => {
                         let x = r!(b(i));
-                        if x.is_int() {
-                            r!(a) = Value::int(x.as_int().wrapping_neg());
+                        let inl = if x.is_int() { Value::int(0).sub_inline(x) } else { None };
+                        if let Some(v) = inl {
+                            r!(a) = v;
                         } else if x.is_float() {
                             r!(a) = Value::float(-x.as_float());
                         } else {
-                            let v = protect!(self.unm_meta(x, Some(b(i))));
+                            let v = slow!(self.unm_meta(x, Some(b(i))));
                             r!(a) = v;
                         }
                     }
@@ -469,7 +500,7 @@ impl<H> Vm<H> {
                     }
                     ops::JMP => {
                         let off = sj(i);
-                        pc = (pc as isize + off as isize) as usize;
+                        ip = ip.offset(off as isize);
                         if off < 0 {
                             check_fuel!();
                         }
@@ -479,9 +510,9 @@ impl<H> Vm<H> {
                         let eq = if x.0 == y.0 {
                             !(x.is_float() && x.as_float().is_nan())
                         } else if x.is_table() && y.is_table() {
-                            protect!(self.equals(x, y))
+                            slow!(self.equals(x, y))
                         } else {
-                            x.raw_eq(y)
+                            self.ints.raw_eq(x, y)
                         };
                         cond!(i, eq);
                     }
@@ -492,7 +523,7 @@ impl<H> Vm<H> {
                         } else if x.is_float() && y.is_float() {
                             x.as_float() < y.as_float()
                         } else {
-                            protect!(self.less_than(x, y))
+                            slow!(self.less_than(x, y))
                         };
                         cond!(i, res);
                     }
@@ -503,12 +534,12 @@ impl<H> Vm<H> {
                         } else if x.is_float() && y.is_float() {
                             x.as_float() <= y.as_float()
                         } else {
-                            protect!(self.less_equal(x, y))
+                            slow!(self.less_equal(x, y))
                         };
                         cond!(i, res);
                     }
                     ops::EQK => {
-                        cond!(i, r!(a).raw_eq(kst!(b(i))));
+                        cond!(i, self.ints.raw_eq(r!(a), kst!(b(i))));
                     }
                     ops::EQI => {
                         let x = r!(a);
@@ -531,7 +562,7 @@ impl<H> Vm<H> {
                             x.as_float() < imm as f64
                         } else {
                             let m = Value::int(imm);
-                            protect!(self.less_than(x, m))
+                            slow!(self.less_than(x, m))
                         };
                         cond!(i, res);
                     }
@@ -544,7 +575,7 @@ impl<H> Vm<H> {
                             x.as_float() <= imm as f64
                         } else {
                             let m = Value::int(imm);
-                            protect!(self.less_equal(x, m))
+                            slow!(self.less_equal(x, m))
                         };
                         cond!(i, res);
                     }
@@ -557,7 +588,7 @@ impl<H> Vm<H> {
                             x.as_float() > imm as f64
                         } else {
                             let m = Value::int(imm);
-                            protect!(self.less_than(m, x))
+                            slow!(self.less_than(m, x))
                         };
                         cond!(i, res);
                     }
@@ -570,7 +601,7 @@ impl<H> Vm<H> {
                             x.as_float() >= imm as f64
                         } else {
                             let m = Value::int(imm);
-                            protect!(self.less_equal(m, x))
+                            slow!(self.less_equal(m, x))
                         };
                         cond!(i, res);
                     }
@@ -611,10 +642,9 @@ impl<H> Vm<H> {
                             proto = (*cl).proto;
                             base = nbase;
                             regs = stack.add(nbase);
-                            pc = 0;
-                            code = p.code.as_ptr();
+                            ip = p.code.as_ptr();
                             k = p.k.as_ptr();
-                            ic = p.ic.as_ptr();
+                            icd = p.ic.as_ptr() as isize - ip as isize;
                             continue;
                         }
                         match self.call_slow(func, nargs, wanted)? {
@@ -642,11 +672,11 @@ impl<H> Vm<H> {
                             let f = self.frames.get_unchecked(n - 2);
                             proto = f.proto;
                             base = f.base;
-                            pc = f.pc;
                             let p = &*proto;
-                            code = p.code.as_ptr();
+                            let code = p.code.as_ptr();
+                            ip = code.add(f.pc);
                             k = p.k.as_ptr();
-                            ic = p.ic.as_ptr();
+                            icd = p.ic.as_ptr() as isize - code as isize;
                             upv = f.upv;
                             regs = stack.add(base);
                         } else {
@@ -658,7 +688,7 @@ impl<H> Vm<H> {
                         let src = base - nvar;
                         let want = c(i);
                         if want == 0 {
-                            fuel -= nvar as i64;
+                            self.fuel -= nvar as i64;
                             check_fuel!();
                             let end = base + a + nvar;
                             if end + crate::vm::STACK_SLACK > self.stack.len() {
@@ -678,19 +708,25 @@ impl<H> Vm<H> {
                     ops::FORPREP => {
                         let skip = protect!(self.for_prep(base + a));
                         if skip {
-                            pc += bx(i) + 1;
+                            ip = ip.add(bx(i) + 1);
                         }
                     }
                     ops::FORLOOP => {
                         let step = r!(a + 2);
-                        if step.is_int() {
-                            let cnt = r!(a + 1).0;
-                            if cnt > 0 {
-                                r!(a + 1) = Value(cnt - 1);
-                                let idx = Value::int(r!(a).as_int().wrapping_add(step.as_int()));
-                                r!(a) = idx;
-                                r!(a + 3) = idx;
-                                pc -= bx(i);
+                        let cnt = r!(a + 1).0;
+                        if step.is_int() && (cnt as i64) > 0 {
+                            // for_prep marked this loop inline: every index lies
+                            // between two inline integers, so the add cannot leave the range.
+                            r!(a + 1) = Value(cnt - 1);
+                            let idx = Value::int(r!(a).as_int() + step.as_int());
+                            r!(a) = idx;
+                            r!(a + 3) = idx;
+                            ip = ip.sub(bx(i));
+                            check_fuel!();
+                        } else if !step.is_float() {
+                            if cnt & !SLOW_LOOP != 0 {
+                                slow!(self.for_step_big(base + a));
+                                ip = ip.sub(bx(i));
                                 check_fuel!();
                             }
                         } else {
@@ -700,7 +736,7 @@ impl<H> Vm<H> {
                             if if st > 0.0 { idx <= lim } else { idx >= lim } {
                                 r!(a) = Value::float(idx);
                                 r!(a + 3) = Value::float(idx);
-                                pc -= bx(i);
+                                ip = ip.sub(bx(i));
                                 check_fuel!();
                             }
                         }
@@ -711,7 +747,7 @@ impl<H> Vm<H> {
                         let nres = c(i);
                         if f == self.next_fn && st.is_table() {
                             let ctl = r!(a + 2);
-                            match self.heap.tables.items[st.as_index() as usize].next_hinted(ctl, &*ic.add(pc - 1)) {
+                            match self.heap.tables.items[st.as_index() as usize].next_hinted(ctl, icache!(), &self.ints.vals) {
                                 Ok(Some((kk, vv))) => {
                                     r!(a + 3) = kk;
                                     if nres >= 2 {
@@ -760,7 +796,7 @@ impl<H> Vm<H> {
                         let v = r!(a + 3);
                         if !v.is_nil() {
                             r!(a + 2) = v;
-                            pc -= bx(i);
+                            ip = ip.sub(bx(i));
                             check_fuel!();
                         }
                     }
@@ -894,41 +930,76 @@ impl<H> Vm<H> {
         self.rt_error(&format!("bad 'for' {what} (number expected, got {})", v.type_name()))
     }
 
+    /// One step of an integer loop whose indices may leave the inline range.
+    #[cold]
+    fn for_step_big(&mut self, ra: usize) -> Result<(), Error> {
+        self.stack[ra + 1] = Value(self.stack[ra + 1].0 - 1);
+        let (x, st) = (
+            self.ints.get(self.stack[ra]),
+            self.ints.get(self.stack[ra + 2]),
+        );
+        let idx = self.int_checked(x.unwrap_or(0).wrapping_add(st.unwrap_or(0)))?;
+        self.stack[ra] = idx;
+        self.stack[ra + 3] = idx;
+        Ok(())
+    }
+
     /// Prepares a numeric for loop at `ra`; true if it runs zero times.
     fn for_prep(&mut self, ra: usize) -> Result<bool, Error> {
         let (init, limit, step) = (self.stack[ra], self.stack[ra + 1], self.stack[ra + 2]);
-        if init.is_int() && step.is_int() {
-            let (i0, st) = (init.as_int(), step.as_int());
+        if let (Some(i0), Some(st)) = (self.ints.get(init), self.ints.get(step)) {
             if st == 0 {
                 return Err(self.rt_error("'for' step is zero"));
             }
-            let lim = if limit.is_int() {
-                limit.as_int()
+            let lim = if let Some(l) = self.ints.get(limit) {
+                l
             } else if limit.is_float() {
                 let f = limit.as_float();
-                if f.is_nan() {
-                    return Ok(true);
-                }
                 let f = if st > 0 { f.floor() } else { f.ceil() };
-                f.clamp(MIN_INT as f64, MAX_INT as f64) as i64
+                match crate::ints::float_to_int(f) {
+                    Some(l) => l,
+                    // Out of range or NaN, as Lua 5.4's forlimit: clip, or skip
+                    // when the limit is beyond reach in the step's direction.
+                    None if f.is_nan() => return Ok(true),
+                    None if f > 0.0 => {
+                        if st < 0 {
+                            return Ok(true);
+                        }
+                        i64::MAX
+                    }
+                    None => {
+                        if st > 0 {
+                            return Ok(true);
+                        }
+                        i64::MIN
+                    }
+                }
             } else {
                 return Err(self.for_error("limit", limit));
             };
             if (st > 0 && i0 > lim) || (st < 0 && i0 < lim) {
                 return Ok(true);
             }
-            let count = if st > 0 { (lim - i0) as u64 / st as u64 } else { (i0 - lim) as u64 / (-(st + 1) as u64 + 1) };
-            self.stack[ra + 1] = Value(count);
+            let count = if st > 0 {
+                (lim as u64).wrapping_sub(i0 as u64) / st as u64
+            } else {
+                (i0 as u64).wrapping_sub(lim as u64) / ((-(st + 1)) as u64 + 1)
+            };
+            // The count lives in a register the collector scans; see SLOW_LOOP.
+            // No fuel budget reaches 2^62 iterations.
+            let count = count.min(MAX_COUNT);
+            let inline = step.is_int() && init.is_int() && fits_inline(lim);
+            self.stack[ra + 1] = Value(if inline { count } else { count | SLOW_LOOP });
             self.stack[ra + 3] = init;
             return Ok(false);
         }
-        let Some(lim) = limit.to_f64() else {
+        let Some(lim) = self.ints.to_f64(limit) else {
             return Err(self.for_error("limit", limit));
         };
-        let Some(st) = step.to_f64() else {
+        let Some(st) = self.ints.to_f64(step) else {
             return Err(self.for_error("step", step));
         };
-        let Some(i0) = init.to_f64() else {
+        let Some(i0) = self.ints.to_f64(init) else {
             return Err(self.for_error("initial value", init));
         };
         if st == 0.0 {
