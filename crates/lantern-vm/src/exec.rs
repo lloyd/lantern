@@ -99,9 +99,10 @@ impl<H> Vm<H> {
         let _ = entry;
         let mut proto: *const LProto;
         let mut k: *const Value;
-        // Byte offset from an instruction to its inline cache slot, so the
-        // slot comes from `ip` without recovering the index.
-        let mut icd: isize;
+        // The cache array's pointer, moved back by the code's address so that
+        // adding `ip`'s address lands on the slot of the instruction before
+        // `ip`: one add, and the pointer keeps the cache array's provenance.
+        let mut icb: *const std::cell::Cell<u32>;
         let mut upv: *const *mut Upval;
         let mut base: usize;
         // The next instruction; a pointer rather than an index so dispatch
@@ -140,7 +141,7 @@ impl<H> Vm<H> {
                     ip = code.add(f.pc);
                     set_fuel!();
                     k = p.k.as_ptr();
-                    icd = p.ic.as_ptr() as isize - code as isize;
+                    icb = p.ic.as_ptr().wrapping_byte_sub(code.addr() + 4);
                     upv = f.upv;
                     stack = self.stack.as_mut_ptr();
                     regs = stack.add(base);
@@ -220,10 +221,7 @@ impl<H> Vm<H> {
             // The cache slot of the instruction being executed.
             macro_rules! icache {
                 () => {
-                    &*(*proto)
-                        .ic
-                        .as_ptr()
-                        .with_addr(ip.addr().wrapping_add_signed(icd - 4))
+                    &*icb.wrapping_byte_add(ip.addr())
                 };
             }
             macro_rules! kst {
@@ -702,7 +700,7 @@ impl<H> Vm<H> {
                             regs = stack.add(nbase);
                             rebase!(p.code.as_ptr());
                             k = p.k.as_ptr();
-                            icd = p.ic.as_ptr() as isize - ip as isize;
+                            icb = p.ic.as_ptr().wrapping_byte_sub(ip.addr() + 4);
                             continue;
                         }
                         sync_fuel!();
@@ -735,7 +733,7 @@ impl<H> Vm<H> {
                             let code = p.code.as_ptr();
                             rebase!(code.add(f.pc));
                             k = p.k.as_ptr();
-                            icd = p.ic.as_ptr() as isize - code as isize;
+                            icb = p.ic.as_ptr().wrapping_byte_sub(code.addr() + 4);
                             upv = f.upv;
                             regs = stack.add(base);
                         } else {

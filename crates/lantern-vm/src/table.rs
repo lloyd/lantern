@@ -427,8 +427,14 @@ impl Table {
                 self.mm_absent.set(0);
             }
             1 => {
-                // Big integers need the VM's table to order; assume unsorted.
-                if self.has_content && (k.is_big() || self.last_content.is_big() || content_cmp(self.last_content, k, &[]).is_ge()) {
+                let last = self.last_content;
+                let unsorted = if last.is_int() && k.is_int() {
+                    last.as_int() >= k.as_int()
+                } else {
+                    // Big integers need the VM's table to order; assume unsorted.
+                    k.is_big() || last.is_big() || content_cmp(last, k, &[]).is_ge()
+                };
+                if self.has_content && unsorted {
                     self.content_sorted = false;
                 }
                 self.has_content = true;
