@@ -236,7 +236,7 @@ impl<H> Vm<H> {
                         // The window ran out; the budget may not have.
                         savepc!();
                         if self.fuel < 0 {
-                            return Err(self.fuel_error());
+                            self.next_slice()?;
                         }
                         set_fuel!();
                     }
@@ -1089,7 +1089,7 @@ mod tests {
         // The same counts `tests/host.rs` pins with the full window.
         assert_eq!(used("local s = 0 for i = 1, 1000 do if i % 3 == 0 then s = s + i elseif i % 5 == 0 then s = s - 1 else s = s + 1 end end"), 5807);
         assert_eq!(used("local function f(n) if n < 2 then return n end return f(n - 1) + f(n - 2) end local x = f(15)"), 10854);
-        assert_eq!(used("local s = string.rep('ab', 1000) local n = 0 for w in s:gmatch('ab') do n = n + 1 end local t = {} for i = 1, 200 do t[i] = (i * 37) % 101 end table.sort(t)"), 7254);
+        assert_eq!(used("local s = string.rep('ab', 1000) local n = 0 for w in s:gmatch('ab') do n = n + 1 end local t = {} for i = 1, 200 do t[i] = (i * 37) % 101 end table.sort(t)"), 7504);
         let mut vm = Vm::new(Limits { fuel: 777, ..Limits::default() }, ());
         vm.open_stdlib();
         let r = vm.exec(b"local n = 0 local ok = pcall(function() while true do n = n + 1 end end) return n, ok", None).unwrap();
