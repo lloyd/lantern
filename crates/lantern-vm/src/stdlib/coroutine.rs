@@ -19,6 +19,8 @@ pub(super) fn open<H>(vm: &mut Vm<H>) {
     vm.wrap_call = vm.native("coroutine.wrap_call", wrap_call);
 }
 
+const HOST_WAIT: &[u8] = b"cannot resume a coroutine waiting on the host";
+
 fn check_fn<H>(vm: &mut Vm<H>, a: &Args) -> Result<Value, Error> {
     let f = vm.arg(a, 0);
     if f.is_callable_fn() {
@@ -47,8 +49,18 @@ fn create<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
 
 fn resume<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let co = check_co(vm, &a)?;
+    if vm.waiting_on_host(co) {
+        vm.ret(Value::FALSE);
+        let e = vm.intern(HOST_WAIT);
+        vm.ret(e);
+        return Ok(());
+    }
     let args: Vec<Value> = (1..a.n).map(|i| vm.arg(&a, i)).collect();
-    match vm.resume(co, &args)? {
+    let r = vm.resume(co, &args)?;
+    if vm.host_yield_pending() {
+        return vm.pass_host_yield(co, false, r.unwrap_or_default());
+    }
+    match r {
         Ok(vals) => {
             vm.ret(Value::TRUE);
             for v in vals {
@@ -90,24 +102,22 @@ fn wrap<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
 
 fn wrap_call<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
     let co = vm.upvalue(&a, 0);
+    if vm.waiting_on_host(co) {
+        return Err(vm.error_msg(std::str::from_utf8(HOST_WAIT).unwrap()));
+    }
     let args: Vec<Value> = (0..a.n).map(|i| vm.arg(&a, i)).collect();
-    match vm.resume(co, &args)? {
+    let r = vm.resume(co, &args)?;
+    if vm.host_yield_pending() {
+        return vm.pass_host_yield(co, true, r.unwrap_or_default());
+    }
+    match r {
         Ok(vals) => {
             for v in vals {
                 vm.ret(v);
             }
             Ok(())
         }
-        Err(e) => {
-            if let (Some(msg), Some(w)) = (vm.str_bytes(e), vm.where_(1)) {
-                let mut text = w.into_bytes();
-                text.push(b' ');
-                text.extend_from_slice(msg);
-                let s = vm.new_str(&text)?;
-                return Err(vm.error_value(s));
-            }
-            Err(vm.error_value(e))
-        }
+        Err(e) => Err(vm.wrap_error(e)?),
     }
 }
 
