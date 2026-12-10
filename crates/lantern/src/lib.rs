@@ -9,6 +9,7 @@
 //! ```
 
 pub use lantern_compiler::{compile, disasm::disassemble, CompileError, Proto};
+pub use lantern_fmt::{format, Style};
 pub use lantern_syntax::{parse, SyntaxError};
 pub use lantern_vm::*;
 

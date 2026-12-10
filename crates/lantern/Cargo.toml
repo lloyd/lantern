@@ -7,5 +7,6 @@ license.workspace = true
 
 [dependencies]
 lantern-syntax = { path = "../lantern-syntax" }
+lantern-fmt = { path = "../lantern-fmt" }
 lantern-compiler = { path = "../lantern-compiler" }
 lantern-vm = { path = "../lantern-vm" }

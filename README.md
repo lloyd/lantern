@@ -23,6 +23,7 @@ Lantern is the scripting language AI agents use to write adapters: short program
 
 ```
 crates/lantern-syntax     lexer, parser, syntax tree (src/lexer.rs, parser.rs, ast.rs)
+crates/lantern-fmt        the canonical source layout (src/lib.rs)
 crates/lantern-compiler   single-pass register bytecode compiler and disassembler
 crates/lantern-vm         values, tables, strings, VM, GC, coroutines, limits, stdlib
 crates/lantern            the public facade (src/lib.rs) and the `lantern` CLI (src/main.rs)
@@ -32,6 +33,8 @@ wip/                      SOWs in flight (empty = nothing in flight)
 ```
 
 **Pipeline.** Source is parsed into a tree (`parser.rs`, precedence climbing, nesting capped at 200), compiled in one pass to 32-bit register instructions (`compiler.rs`, `opcode.rs`), linked into a VM (constants resolved, every operand checked by `verify` in `vm.rs`), and run by one dispatch loop (`exec.rs`). `lantern --dis file.lua` prints the bytecode.
+
+**Formatting.** `lantern::format(src, &Style::default())` returns source in the one canonical layout: 2-space indents, 120 columns, calls always parenthesised, semicolons dropped, at most one blank line between statements. A table or argument list stays on one line if it fits; otherwise one item per line, and a call's last table or function argument hugs the call. Literals keep their source text and every comment stays, before the statement or field it preceded or at the end of its line. The formatter parses its own output and errors rather than return text whose tree or comments differ, so a host can format anything it is given. `lantern --fmt file.lua` prints the result; `--fmt --check` fails if the file would change.
 
 **Values** (`value.rs`) are NaN-boxed 8-byte words: floats are raw bits; nil, booleans, integers, strings, tables, closures, natives and coroutines are tagged. Integers are 64-bit and wrap as in Lua 5.4. Those within ±2^47 live in the word; larger ones are "big": an index into a per-VM table (`ints.rs`) that holds each distinct value once, so equality stays a bit compare. An integer that fits in the word is never big. Integer–float comparisons are exact, and an integral float in i64 range is the same table key as its integer. Strings are interned for the life of the VM (`strings.rs`), so equality is an integer compare. Tables (`table.rs`) have an array part for 1..n, whose last element is never nil so `#t` is always a border, and an insertion-ordered hash part. Iteration order is canonical: array part, string keys in insertion order, numbers and booleans sorted, then identity keys in insertion order. Field reads and writes with constant keys, and `pairs` steps, use a per-instruction cache.
 
