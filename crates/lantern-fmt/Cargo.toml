@@ -1,0 +1,9 @@
+[package]
+name = "lantern-fmt"
+description = "The canonical layout for Lantern source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lantern-syntax = { path = "../lantern-syntax" }
