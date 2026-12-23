@@ -5,7 +5,7 @@ members = ["crates/lantern-syntax", "crates/lantern-fmt", "crates/lantern-compil
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "LicenseRef-MIT-NC"
+license = "MIT"
 authors = ["Lloyd Hilaiel"]
 
 [profile.release]
