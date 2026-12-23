@@ -183,7 +183,15 @@ pub struct Coroutine {
 
 impl Coroutine {
     pub fn dead() -> Coroutine {
-        Coroutine { st: ThreadState::default(), status: CoStatus::Dead, entry: Value::NIL, started: true, yield_dest: (0, 0), host_wait: false, awaiting: None }
+        Coroutine {
+            st: ThreadState::default(),
+            status: CoStatus::Dead,
+            entry: Value::NIL,
+            started: true,
+            yield_dest: (0, 0),
+            host_wait: false,
+            awaiting: None,
+        }
     }
 }
 

@@ -1,33 +1,65 @@
 -- Metatables, metamethods, pcall and error values.
 local function eq(a, b, msg)
-  if a ~= b then error((msg or "eq") .. ": expected " .. tostring(b) .. ", got " .. tostring(a), 2) end
+  if a ~= b then
+    error((msg or "eq") .. ": expected " .. tostring(b) .. ", got " .. tostring(a), 2)
+  end
 end
 
 local V = {}
 V.__index = V
-V.__add = function(a, b) return setmetatable({ x = a.x + b.x }, V) end
-V.__sub = function(a, b) return setmetatable({ x = a.x - b.x }, V) end
-V.__mul = function(a, b)
-  if type(b) == "number" then return setmetatable({ x = a.x * b }, V) end
-  return setmetatable({ x = a * b.x }, V)
+V.__add = function(a, b)
+  return setmetatable({x = a.x + b.x}, V)
 end
-V.__div = function(a, b) return "div" end
-V.__mod = function(a, b) return "mod" end
-V.__pow = function(a, b) return "pow" end
-V.__unm = function(a) return setmetatable({ x = -a.x }, V) end
-V.__eq = function(a, b) return a.x == b.x end
-V.__lt = function(a, b) return a.x < b.x end
-V.__le = function(a, b) return a.x <= b.x end
-V.__len = function(a) return a.x end
+V.__sub = function(a, b)
+  return setmetatable({x = a.x - b.x}, V)
+end
+V.__mul = function(a, b)
+  if type(b) == "number" then
+    return setmetatable({x = a.x * b}, V)
+  end
+  return setmetatable({x = a * b.x}, V)
+end
+V.__div = function(a, b)
+  return "div"
+end
+V.__mod = function(a, b)
+  return "mod"
+end
+V.__pow = function(a, b)
+  return "pow"
+end
+V.__unm = function(a)
+  return setmetatable({x = -a.x}, V)
+end
+V.__eq = function(a, b)
+  return a.x == b.x
+end
+V.__lt = function(a, b)
+  return a.x < b.x
+end
+V.__le = function(a, b)
+  return a.x <= b.x
+end
+V.__len = function(a)
+  return a.x
+end
 V.__concat = function(a, b)
   local ax = type(a) == "table" and a.x or a
   local bx = type(b) == "table" and b.x or b
   return ax .. "|" .. bx
 end
-V.__call = function(self, y) return self.x + y end
-V.__tostring = function(self) return "V(" .. self.x .. ")" end
-function V.new(x) return setmetatable({ x = x }, V) end
-function V:double() return V.new(self.x * 2) end
+V.__call = function(self, y)
+  return self.x + y
+end
+V.__tostring = function(self)
+  return "V(" .. self.x .. ")"
+end
+function V.new(x)
+  return setmetatable({x = x}, V)
+end
+function V:double()
+  return V.new(self.x * 2)
+end
 
 local a, b = V.new(1), V.new(2)
 eq((a + b).x, 3)
@@ -56,23 +88,36 @@ eq(getmetatable(a), V)
 eq(getmetatable("x") == nil or type(getmetatable("x")) == "table", true)
 
 -- __index chains and functions
-local base = { greet = function() return "hi" end }
-local mid = setmetatable({}, { __index = base })
-local top = setmetatable({}, { __index = mid })
+local base = {
+  greet = function()
+    return "hi"
+  end,
+}
+local mid = setmetatable({}, {__index = base})
+local top = setmetatable({}, {__index = mid})
 eq(top.greet(), "hi")
-local dyn = setmetatable({}, { __index = function(t, k) return k .. "!" end })
+local dyn = setmetatable({}, {
+  __index = function(t, k)
+    return k .. "!"
+  end,
+})
 eq(dyn.foo, "foo!")
 eq(rawget(dyn, "foo"), nil)
 
 -- __newindex
 local log = {}
-local proxy = setmetatable({}, { __newindex = function(t, k, v) log[#log + 1] = k; rawset(t, k, v) end })
+local proxy = setmetatable({}, {
+  __newindex = function(t, k, v)
+    log[#log + 1] = k
+    rawset(t, k, v)
+  end,
+})
 proxy.a = 1
 proxy.a = 2
 eq(#log, 1)
 eq(proxy.a, 2)
 local store = {}
-local redirect = setmetatable({}, { __newindex = store })
+local redirect = setmetatable({}, {__newindex = store})
 redirect.z = 9
 eq(store.z, 9)
 eq(rawget(redirect, "z"), nil)
@@ -80,12 +125,20 @@ eq(rawget(redirect, "z"), nil)
 -- rawequal, rawset, rawget
 eq(rawequal(a, V.new(1)), false)
 eq(rawequal(a, a), true)
-local rs = setmetatable({}, { __newindex = function() error("no") end })
+local rs = setmetatable({}, {
+  __newindex = function()
+    error("no")
+  end,
+})
 rawset(rs, "k", 1)
 eq(rs.k, 1)
 
 -- __eq only for same types
-local e1 = setmetatable({}, { __eq = function() return true end })
+local e1 = setmetatable({}, {
+  __eq = function()
+    return true
+  end,
+})
 eq(e1 == {}, true)
 eq(e1 == 1, false)
 
@@ -93,26 +146,51 @@ eq(e1 == 1, false)
 local ok, err = pcall(error, "plain")
 eq(ok, false)
 eq(err, "plain")
-ok, err = pcall(function() error("lvl") end)
+ok, err = pcall(function()
+  error("lvl")
+end)
 eq(err:match(":%d+: lvl$") ~= nil, true, err)
-ok, err = pcall(function() error("nolvl", 0) end)
+ok, err = pcall(function()
+  error("nolvl", 0)
+end)
 eq(err, "nolvl")
-ok, err = pcall(function() error({ code = 7 }) end)
+ok, err = pcall(function()
+  error({code = 7})
+end)
 eq(type(err), "table")
 eq(err.code, 7)
-ok, err = pcall(function() error() end)
+ok, err = pcall(function()
+  error()
+end)
 eq(err, nil)
-local r1, r2, r3 = pcall(function() return 1, 2 end)
-eq(r1, true); eq(r2, 1); eq(r3, 2)
+local r1, r2, r3 = pcall(function()
+  return 1, 2
+end)
+eq(r1, true)
+eq(r2, 1)
+eq(r3, 2)
 eq(select == nil, select == nil)
 ok, err = pcall(pcall)
 eq(ok, false)
 local o1, o2, o3 = pcall(pcall, error, "x")
-eq(o1, true); eq(o2, false); eq(o3, "x")
-ok, err = pcall(function() local t = setmetatable({}, { __index = function() error("deep") end }) return t.x end)
+eq(o1, true)
+eq(o2, false)
+eq(o3, "x")
+ok, err = pcall(function()
+  local t = setmetatable({}, {
+    __index = function()
+      error("deep")
+    end,
+  })
+  return t.x
+end)
 eq(err:find("deep") ~= nil, true)
-local function thrower() error("inner", 2) end
-ok, err = pcall(function() thrower() end)
+local function thrower()
+  error("inner", 2)
+end
+ok, err = pcall(function()
+  thrower()
+end)
 eq(err:match("^[^:]+:%d+: inner$") ~= nil, true, err)
 ok, err = pcall(nil)
 eq(ok, false)
@@ -124,16 +202,24 @@ ok, err = pcall(assert, false, "custom")
 eq(err, "custom")
 ok, err = pcall(assert, nil)
 eq(err, "assertion failed!")
-ok, err = pcall(assert, false, { 1 })
+ok, err = pcall(assert, false, {1})
 eq(type(err), "table")
 
 -- error in a metamethod unwinds cleanly
-local bad = setmetatable({}, { __add = function() error("addfail") end })
-ok, err = pcall(function() return bad + 1 end)
+local bad = setmetatable({}, {
+  __add = function()
+    error("addfail")
+  end,
+})
+ok, err = pcall(function()
+  return bad + 1
+end)
 eq(ok, false)
 eq(err:find("addfail") ~= nil, true)
 local after = 0
-for i = 1, 3 do after = after + i end
+for i = 1, 3 do
+  after = after + i
+end
 eq(after, 6)
 
 -- tostring / tonumber / type
@@ -170,23 +256,39 @@ ok, err = pcall(setmetatable, 1, {})
 eq(err:find("bad argument #1 to 'setmetatable' %(table expected, got number%)") ~= nil, true, err)
 
 -- ipairs stops at the first nil; pairs visits everything
-local arr = { 1, 2, nil, 4 }
+local arr = {1, 2, nil, 4}
 local cnt = 0
-for i, v in ipairs(arr) do cnt = cnt + 1 end
+for i, v in ipairs(arr) do
+  cnt = cnt + 1
+end
 eq(cnt, 2)
 local keys = 0
-for k, v in pairs({ a = 1, b = 2, 3, 4 }) do keys = keys + 1 end
+for k, v in pairs({a = 1, b = 2, 3, 4}) do
+  keys = keys + 1
+end
 eq(keys, 4)
-local proxied = setmetatable({}, { __index = function(t, i) if i <= 3 then return i * 10 end end })
+local proxied = setmetatable({}, {
+  __index = function(t, i)
+    if i <= 3 then
+      return i * 10
+    end
+  end,
+})
 local sum = 0
-for i, v in ipairs(proxied) do sum = sum + v end
+for i, v in ipairs(proxied) do
+  sum = sum + v
+end
 eq(sum, 60)
 -- modifying existing fields during traversal is allowed
-local mod = { a = 1, b = 2, c = 3 }
-for k in pairs(mod) do mod[k] = nil end
+local mod = {a = 1, b = 2, c = 3}
+for k in pairs(mod) do
+  mod[k] = nil
+end
 eq(next == nil and "x" or "x", "x")
 local left = 0
-for _ in pairs(mod) do left = left + 1 end
+for _ in pairs(mod) do
+  left = left + 1
+end
 eq(left, 0)
 
 print("meta ok")

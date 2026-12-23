@@ -146,12 +146,8 @@ impl Ints {
     #[inline(never)]
     fn mixed_eq(&self, a: Value, b: Value) -> bool {
         match (a.is_float(), b.is_float()) {
-            (true, false) => self
-                .get(b)
-                .is_some_and(|i| float_to_int(a.as_float()) == Some(i)),
-            (false, true) => self
-                .get(a)
-                .is_some_and(|i| float_to_int(b.as_float()) == Some(i)),
+            (true, false) => self.get(b).is_some_and(|i| float_to_int(a.as_float()) == Some(i)),
+            (false, true) => self.get(a).is_some_and(|i| float_to_int(b.as_float()) == Some(i)),
             _ => false,
         }
     }
@@ -262,10 +258,7 @@ mod tests {
         assert!(t.raw_eq(p, Value::float((1u64 << 53) as f64)));
         let q = t.int((1 << 53) + 1);
         assert!(!t.raw_eq(q, Value::float((1u64 << 53) as f64)));
-        assert_eq!(
-            t.cmp(q, Value::float((1u64 << 53) as f64)),
-            Some(Ordering::Greater)
-        );
+        assert_eq!(t.cmp(q, Value::float((1u64 << 53) as f64)), Some(Ordering::Greater));
         assert_eq!(int_float_cmp(3, 3.5), Some(Ordering::Less));
         assert_eq!(int_float_cmp(4, 3.5), Some(Ordering::Greater));
         assert_eq!(int_float_cmp(-4, -3.5), Some(Ordering::Less));

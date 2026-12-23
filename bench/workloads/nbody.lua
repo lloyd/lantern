@@ -6,7 +6,7 @@ local function rnd()
 end
 local bodies = {}
 for i = 1, 50 do
-  bodies[i] = { x = rnd() * 100, y = rnd() * 100, vx = 0.0, vy = 0.0, m = 0.5 + rnd() }
+  bodies[i] = {x = rnd() * 100, y = rnd() * 100, vx = 0.0, vy = 0.0, m = 0.5 + rnd()}
 end
 local n = #bodies
 for step = 1, 200 do

@@ -501,15 +501,27 @@ impl<H> Vm<H> {
                             slow!(self.table_grew(t));
                         }
                     }
-                    ops::ADD => arith!(a, r!(b(i)), r!(c(i)), Add, Value::add_inline, |x: f64, y: f64| x + y, Some(b(i)), Some(c(i))),
-                    ops::SUB => arith!(a, r!(b(i)), r!(c(i)), Sub, Value::sub_inline, |x: f64, y: f64| x - y, Some(b(i)), Some(c(i))),
-                    ops::MUL => arith!(a, r!(b(i)), r!(c(i)), Mul, Value::mul_inline, |x: f64, y: f64| x * y, Some(b(i)), Some(c(i))),
+                    ops::ADD => {
+                        arith!(a, r!(b(i)), r!(c(i)), Add, Value::add_inline, |x: f64, y: f64| x + y, Some(b(i)), Some(c(i)))
+                    }
+                    ops::SUB => {
+                        arith!(a, r!(b(i)), r!(c(i)), Sub, Value::sub_inline, |x: f64, y: f64| x - y, Some(b(i)), Some(c(i)))
+                    }
+                    ops::MUL => {
+                        arith!(a, r!(b(i)), r!(c(i)), Mul, Value::mul_inline, |x: f64, y: f64| x * y, Some(b(i)), Some(c(i)))
+                    }
                     ops::DIV => farith!(a, r!(b(i)), r!(c(i)), Div, |x: f64, y: f64| x / y, Some(b(i)), Some(c(i))),
                     ops::POW => farith!(a, r!(b(i)), r!(c(i)), Pow, f64::powf, Some(b(i)), Some(c(i))),
                     ops::MOD => modop!(a, r!(b(i)), r!(c(i)), Some(b(i)), Some(c(i))),
-                    ops::ADDK => arith!(a, r!(b(i)), kst!(c(i)), Add, Value::add_inline, |x: f64, y: f64| x + y, Some(b(i)), None),
-                    ops::SUBK => arith!(a, r!(b(i)), kst!(c(i)), Sub, Value::sub_inline, |x: f64, y: f64| x - y, Some(b(i)), None),
-                    ops::MULK => arith!(a, r!(b(i)), kst!(c(i)), Mul, Value::mul_inline, |x: f64, y: f64| x * y, Some(b(i)), None),
+                    ops::ADDK => {
+                        arith!(a, r!(b(i)), kst!(c(i)), Add, Value::add_inline, |x: f64, y: f64| x + y, Some(b(i)), None)
+                    }
+                    ops::SUBK => {
+                        arith!(a, r!(b(i)), kst!(c(i)), Sub, Value::sub_inline, |x: f64, y: f64| x - y, Some(b(i)), None)
+                    }
+                    ops::MULK => {
+                        arith!(a, r!(b(i)), kst!(c(i)), Mul, Value::mul_inline, |x: f64, y: f64| x * y, Some(b(i)), None)
+                    }
                     ops::DIVK => farith!(a, r!(b(i)), kst!(c(i)), Div, |x: f64, y: f64| x / y, Some(b(i)), None),
                     ops::POWK => farith!(a, r!(b(i)), kst!(c(i)), Pow, f64::powf, Some(b(i)), None),
                     ops::MODK => modop!(a, r!(b(i)), kst!(c(i)), Some(b(i)), None),
@@ -676,7 +688,9 @@ impl<H> Vm<H> {
                         let nargs = if b(i) != 0 { b(i) - 1 } else { self.top - func - 1 };
                         let wanted = c(i) as i32 - 1;
                         save_ip!();
-                        if r!(a).is_func() && !(*self.heap.closures.items.get_unchecked(r!(a).as_index() as usize).proto).is_vararg {
+                        if r!(a).is_func()
+                            && !(*self.heap.closures.items.get_unchecked(r!(a).as_index() as usize).proto).is_vararg
+                        {
                             // `push_frame` and `load_frame!` fused for the common case.
                             // A raw pointer: growing the value stack below does not touch the arena.
                             let cl: *const Closure = self.heap.closures.items.as_ptr().add(r!(a).as_index() as usize);
@@ -694,7 +708,17 @@ impl<H> Vm<H> {
                                 *stack.add(nbase + j) = Value::NIL;
                             }
                             upv = (*cl).upvals.as_ptr();
-                            self.frames.push(Frame { cl: r!(a).as_index(), proto: (*cl).proto, upv, base: nbase, ret: func, pc: 0, nresults: wanted, flags: 0, nvar: 0 });
+                            self.frames.push(Frame {
+                                cl: r!(a).as_index(),
+                                proto: (*cl).proto,
+                                upv,
+                                base: nbase,
+                                ret: func,
+                                pc: 0,
+                                nresults: wanted,
+                                flags: 0,
+                                nvar: 0,
+                            });
                             proto = (*cl).proto;
                             base = nbase;
                             regs = stack.add(nbase);
@@ -991,10 +1015,7 @@ impl<H> Vm<H> {
     #[cold]
     fn for_step_big(&mut self, ra: usize) -> Result<(), Error> {
         self.stack[ra + 1] = Value(self.stack[ra + 1].0 - 1);
-        let (x, st) = (
-            self.ints.get(self.stack[ra]),
-            self.ints.get(self.stack[ra + 2]),
-        );
+        let (x, st) = (self.ints.get(self.stack[ra]), self.ints.get(self.stack[ra + 2]));
         let idx = self.int_checked(x.unwrap_or(0).wrapping_add(st.unwrap_or(0)))?;
         self.stack[ra] = idx;
         self.stack[ra + 3] = idx;

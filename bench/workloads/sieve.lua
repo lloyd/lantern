@@ -1,6 +1,8 @@
 local n = 2000000
 local p = {}
-for i = 1, n do p[i] = true end
+for i = 1, n do
+  p[i] = true
+end
 p[1] = false
 local i = 2
 while i * i <= n do
@@ -15,6 +17,8 @@ while i * i <= n do
 end
 local c = 0
 for k = 1, n do
-  if p[k] then c = c + 1 end
+  if p[k] then
+    c = c + 1
+  end
 end
 print(c)

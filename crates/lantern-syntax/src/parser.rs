@@ -44,7 +44,8 @@ fn binop(t: &Tok) -> Option<(BinOp, u8, u8)> {
 }
 
 pub fn parse(src: &[u8]) -> PResult<Block> {
-    let mut p = Parser { lx: Lexer::new(src), tok: Tok::Eof, span: Span::default(), ahead: None, prev_end: 0, depth: 0, vararg: true };
+    let mut p =
+        Parser { lx: Lexer::new(src), tok: Tok::Eof, span: Span::default(), ahead: None, prev_end: 0, depth: 0, vararg: true };
     p.advance()?;
     let block = p.block()?;
     if p.tok != Tok::Eof {
@@ -280,10 +281,7 @@ impl<'a> Parser<'a> {
                         names.push(self.name()?);
                     }
                     if self.tok == Tok::Lt {
-                        return Err(SyntaxError {
-                            message: "local attributes are not supported".into(),
-                            span: self.span,
-                        });
+                        return Err(SyntaxError { message: "local attributes are not supported".into(), span: self.span });
                     }
                     let values = if self.tok == Tok::Assign {
                         self.advance()?;

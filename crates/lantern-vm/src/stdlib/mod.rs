@@ -6,8 +6,8 @@ mod base;
 mod coroutine;
 mod math;
 mod pattern;
-mod string;
 mod strformat;
+mod string;
 mod table;
 
 use crate::error::Error;
