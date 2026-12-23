@@ -6,18 +6,27 @@ A small, fast, governable interpreter for a deterministic dialect of Lua, writte
 
 Lantern is the scripting language AI agents use to write adapters: short programs that translate between systems and must behave the same way every time they run. It runs untrusted code inside hard limits on instructions, memory and stack, gives the same output for the same input on every machine, and is fast and small enough to embed anywhere.
 
-## Rules
+## Sassy core 0.3: don't edit in place, override below
 
-1. **No documentation.** The only hand-maintained prose in the tree is this README and `wip/`. No design docs, notes, decision records or per-folder READMEs. `CLAUDE.md` and `AGENTS.md` say one thing: read the README. Generated artifacts are allowed if one command regenerates them and nobody edits them by hand. *Why:* every extra prose file is a place for drift to hide.
-2. **Comments say why, never what.** Required for the safety argument on every `unsafe` block and the reason behind a non-obvious constant, workaround or piece of math. Banned: commented-out code, TODOs (do it or write a SOW), changelogs, and references to SOWs. *Why:* the code says what.
-3. **SOW refs live in commit titles only,** never in code or comments. *Why:* `git log --grep` is the archive.
-4. **Every non-trivial change has a SOW** in `wip/`, shaped and sized per Sassy v0.2: a 20-second TL;DR, 600 words at most. *Why:* the approver must be able to read what they approve.
-5. **Only Lua and Rust in the tree,** plus Cargo manifests and these markdown files. Test expectations and the benchmark baseline are Lua. *Why:* one toolchain to trust, and the language checks its own data.
-6. **Determinism is a contract.** Nothing a script can observe may depend on addresses, hashing, time, the OS or the environment. *Why:* adapters must replay exactly.
-7. **No script can hurt the host.** Every loop, recursion, native helper and allocation a script can drive is bounded by fuel, depth, stack bytes or memory, and reports an error instead of aborting. *Why:* the code is written by machines and not reviewed line by line.
-8. **The dialect is fixed by the scripting-runtime spec.** Keep its [K] behaviour except the reversals listed under Dialect, never reproduce a [D] defect, and take Lua 5.4 behaviour for [C] quirks except the three exceptions listed there. *Why:* agents learn one language and it must not move under them.
-9. **Performance is locked.** `cargo run --release -p lantern-bench -- --check` must pass before a change lands; the baseline moves only in a commit that says why. *Why:* speed lost silently is never found again.
-10. **Who rules:** Lloyd Hilaiel accepts SOWs and amendments to Purpose and Rules.
+*[Sassy](https://github.com/lloyd/sassy) 0.3, by Lloyd Hilaiel: a minimal spec system of one README plus one statement of work (SOW) per change in flight. To override a rule, delete it here and write your own under Local rules.*
+
+- **This README is the source of truth** for what this project is and why. *Why:* one source can't drift from itself.
+- **One SOW per piece of work in `wip/`, opening with a TL;DR (Goal, Context, In, Out); when it's done or abandoned, fold what matters into this README and delete it.** *Why:* truth lives here, history in git.
+- **A SOW's TL;DR runs 100 words at most, and the whole SOW 600 words at most.** *Why:* the approver can read what they approve.
+- **If the code and this README disagree, that's a bug.** Fix one of them. *Why:* drift is what Sassy exists to stop.
+- **The owner named under Local rules accepts every SOW, and every change to Purpose or the rules, before its work lands.** *Why:* humans decide, agents execute.
+- **No documentation.** The only hand-maintained prose is this README and `wip/`; `CLAUDE.md` and `AGENTS.md` say only "read the README". Generated files are fine if one command rebuilds them. *Why:* every extra prose file is a place for drift to hide.
+- **Comments say why, never what.** Required on every `unsafe` block and any non-obvious constant, workaround or math. Banned: commented-out code, TODOs, changelogs and SOW refs. *Why:* the code says what.
+- **Commits for a SOW start their title with `[SOW <id>]`,** the id being the SOW's file name, `YYYYMMDD-slug`. *Why:* `git log --grep` is the archive.
+
+## Local rules
+
+1. **Only Lua and Rust in the tree,** plus Cargo manifests and these markdown files. Test expectations and the benchmark baseline are Lua. *Why:* one toolchain to trust, and the language checks its own data.
+2. **Determinism is a contract.** Nothing a script can observe may depend on addresses, hashing, time, the OS or the environment. *Why:* adapters must replay exactly.
+3. **No script can hurt the host.** Every loop, recursion, native helper and allocation a script can drive is bounded by fuel, depth, stack bytes or memory, and reports an error instead of aborting. *Why:* the code is written by machines and not reviewed line by line.
+4. **The dialect is fixed by the scripting-runtime spec.** Keep its [K] behaviour except the reversals listed under Dialect, never reproduce a [D] defect, and take Lua 5.4 behaviour for [C] quirks except the three exceptions listed there. *Why:* agents learn one language and it must not move under them.
+5. **Performance is locked.** `cargo run --release -p lantern-bench -- --check` must pass before a change lands; the baseline moves only in a commit that says why. *Why:* speed lost silently is never found again.
+6. **Owner:** Lloyd Hilaiel accepts SOWs and amendments to Purpose and the rules.
 
 ## How it works
 
