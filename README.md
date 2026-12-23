@@ -24,7 +24,7 @@ Lantern is the scripting language AI agents use to write adapters: short program
 1. **Only Lua and Rust in the tree,** plus Cargo manifests and these markdown files. Test expectations and the benchmark baseline are Lua. *Why:* one toolchain to trust, and the language checks its own data.
 2. **Determinism is a contract.** Nothing a script can observe may depend on addresses, hashing, time, the OS or the environment. *Why:* adapters must replay exactly.
 3. **No script can hurt the host.** Every loop, recursion, native helper and allocation a script can drive is bounded by fuel, depth, stack bytes or memory, and reports an error instead of aborting. *Why:* the code is written by machines and not reviewed line by line.
-4. **The dialect is fixed by the scripting-runtime spec.** Keep its [K] behaviour except the reversals listed under Dialect, never reproduce a [D] defect, and take Lua 5.4 behaviour for [C] quirks except the three exceptions listed there. *Why:* agents learn one language and it must not move under them.
+4. **The dialect is fixed by this README.** It is Lua 5.4 except where Dialect and Standard library below say otherwise, and a difference they don't list is a bug. *Why:* agents learn one language and it must not move under them.
 5. **Performance is locked.** `cargo run --release -p lantern-bench -- --check` must pass before a change lands; the baseline moves only in a commit that says why. *Why:* speed lost silently is never found again.
 6. **Owner:** Lloyd Hilaiel accepts SOWs and amendments to Purpose and the rules.
 
@@ -68,10 +68,11 @@ Everything else is absent on purpose: no `io`, `os`, `debug`, `load`, `require`,
 **Dialect.** Lua 5.4 syntax and semantics, except:
 - Removed: `//`, bitwise operators, `goto`, local attributes, hex floats, `\u{}` escapes, string-number coercion.
 - Floats print every digit and never an exponent: `1e20` prints `100000000000000000000.0`, `0/0` prints `NaN`.
-- `math.random` is xorshift64 (13, 7, 17), seeded 12345, with the spec's exact formulas, so streams reproduce.
+- `math.random` is xorshift64 (13, 7, 17), seeded 12345, so streams reproduce. Each call takes the next state `r`: `random()` is `r / (2^64 - 1)`, and `random(m, n)` is `m + r % (n - m + 1)`. `randomseed(n)` sets the state to `n`, or to 1 for 0 or no argument.
 - Tables, functions and threads print as `table: 0x<slot>`; natives as `function: native#<n>`.
-- Reversed [K] absences: varargs (`...`, `select`, `table.pack`, `table.unpack`) and `table.concat` behave as in Lua 5.4. The main chunk is a vararg function; `lantern script.lua a b` passes `a`, `b` as `...`.
-- Kept exceptions to Lua 5.4: any primary expression may take suffixes (`"x":upper()`), only LF counts as a line break, and `coroutine.running()` returns `nil, true` on the main thread.
+- Any primary expression may take suffixes (`"x":upper()`), only LF counts as a line break, and `coroutine.running()` returns `nil, true` on the main thread.
+
+**CLI.** `lantern script.lua a b` runs a script with the standard library and passes `a`, `b` as `...`; `-e CODE` runs `CODE` instead of a file. Unlike a host's `Limits::default()`, it sets no limits on fuel or memory: `--fuel N`, `--memory BYTES` and `--depth N` set them. `--dis` and `--fmt [--check]` print the bytecode or the canonical layout and run nothing. Errors go to stderr with exit status 1, or 2 for bad arguments.
 
 **Host API** (`crates/lantern/src/lib.rs` re-exports `lantern-vm`): `Vm::new(limits, host_state)`, `open_stdlib`, `exec`, `load`, `call`, `resume`, `register` and `native_closure` for natives, `get_global`/`set_global`, table and string helpers, `int`, `to_int`, `to_number`, `number` and `raw_equal` for numbers (integers are made through the VM, which holds the big ones), `pin`, `collect`, `gc_counts`, `memory_used`, `memory_peak`, `refuel`, `fuel_left`, `set_check`, `request_host_yield`, `host_yield_pending`, `waiting_on_host`, RNG state get/set. Errors carry a kind (`Runtime`, `Syntax`, `Fuel`, `Interrupted`, `StackOverflow`, `Memory`), the script's error value and a rendered `chunk:line: message`.
 
