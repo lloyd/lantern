@@ -9,21 +9,17 @@ permissions:
 
 jobs:
   sassy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - if: github.event_name == 'pull_request'
-        run: npx -y github:lloyd/sassy check --base origin/${{ github.base_ref }}
-      - if: github.event_name != 'pull_request'
-        run: npx -y github:lloyd/sassy check
+    permissions: { contents: read, pull-requests: write }
+    uses: lloyd/sassy/.github/workflows/sassy.yml@v0.3.3
+    with:
+      model: gemini-4-carbon
+    secrets:
+      llm-key: ${{ secrets.SASSY_LLM_KEY }}
 
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
       - run: sudo apt-get update && sudo apt-get install -y lua5.4
       - run: cargo fmt --all --check

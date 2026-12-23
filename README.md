@@ -78,10 +78,10 @@ Everything else is absent on purpose: no `io`, `os`, `debug`, `load`, `require`,
 
 **Tests.** `cargo test` runs unit tests in each crate, `crates/lantern/tests/host.rs` (limits, fuel, GC, determinism, natives, host yields) and `crates/lantern/tests/conformance.rs`, which runs every `tests/lua/*.lua` script. Scripts check themselves with `assert` and end by printing `<name> ok`. Scripts not starting with `-- lantern-only` must also pass under the reference `lua5.4` when it is installed.
 
-**Checks.** CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check`, clippy, `cargo test` with `lua5.4` installed, and the Sassy check. The Lua layout is a test in `crates/lantern-fmt/tests/fmt.rs`: every script in the tree must already be in the canonical layout. CI doesn't run the performance check, because shared runners are too noisy for it. To run the quick checks on every commit, install the hooks once per clone:
+**Checks.** CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check`, clippy, `cargo test` with `lua5.4` installed, and the Sassy check. The Sassy job calls [Sassy](https://github.com/lloyd/sassy)'s shared workflow at a pinned tag, which also has Gemini review each pull request and comment; the review blocks nothing. The Lua layout is a test in `crates/lantern-fmt/tests/fmt.rs`: every script in the tree must already be in the canonical layout. CI doesn't run the performance check, because shared runners are too noisy for it. To run the quick checks on every commit, install the hooks once per clone:
 
 ```
-npx github:lloyd/sassy hook --run 'cargo fmt --all --check' --run 'cargo test -q -p lantern-fmt'
+npx github:lloyd/sassy#v0.3.3 hook --run 'cargo fmt --all --check' --run 'cargo test -q -p lantern-fmt'
 ```
 
 **Benchmarks.** `cargo run --release -p lantern-bench -- [--lua] [--check] [--save] [names]` runs the 15 workloads in `bench/workloads` in fresh VMs, 7 times each, and prints the fastest run time, compile time and peak VM memory; `--lua` adds `lua5.4` for comparison. `--check` fails if any workload's output changed, its time exceeds the baseline by 15% plus 0.5 ms, or its peak memory by 10%. `--save` rewrites `bench/baseline.lua`; with names, only those entries.
