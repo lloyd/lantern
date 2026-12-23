@@ -1,0 +1,31 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  sassy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - if: github.event_name == 'pull_request'
+        run: npx -y github:lloyd/sassy check --base origin/${{ github.base_ref }}
+      - if: github.event_name != 'pull_request'
+        run: npx -y github:lloyd/sassy check
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y lua5.4
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets
+      - run: cargo test --locked --workspace

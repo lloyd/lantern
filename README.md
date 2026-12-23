@@ -21,7 +21,7 @@ Lantern is the scripting language AI agents use to write adapters: short program
 
 ## Local rules
 
-1. **Only Lua and Rust in the tree,** plus Cargo manifests and these markdown files. Test expectations and the benchmark baseline are Lua. *Why:* one toolchain to trust, and the language checks its own data.
+1. **Only Lua and Rust in the tree,** plus Cargo manifests, `rustfmt.toml`, the CI workflow, `LICENSE`, `.gitignore` and these markdown files. Test expectations and the benchmark baseline are Lua. *Why:* one toolchain to trust, and the language checks its own data.
 2. **Determinism is a contract.** Nothing a script can observe may depend on addresses, hashing, time, the OS or the environment. *Why:* adapters must replay exactly.
 3. **No script can hurt the host.** Every loop, recursion, native helper and allocation a script can drive is bounded by fuel, depth, stack bytes or memory, and reports an error instead of aborting. *Why:* the code is written by machines and not reviewed line by line.
 4. **The dialect is fixed by this README.** It is Lua 5.4 except where Dialect and Standard library below say otherwise, and a difference they don't list is a bug. *Why:* agents learn one language and it must not move under them.
@@ -77,5 +77,11 @@ Everything else is absent on purpose: no `io`, `os`, `debug`, `load`, `require`,
 **Host API** (`crates/lantern/src/lib.rs` re-exports `lantern-vm`): `Vm::new(limits, host_state)`, `open_stdlib`, `exec`, `load`, `call`, `resume`, `register` and `native_closure` for natives, `get_global`/`set_global`, table and string helpers, `int`, `to_int`, `to_number`, `number` and `raw_equal` for numbers (integers are made through the VM, which holds the big ones), `pin`, `collect`, `gc_counts`, `memory_used`, `memory_peak`, `refuel`, `fuel_left`, `set_check`, `request_host_yield`, `host_yield_pending`, `waiting_on_host`, RNG state get/set. Errors carry a kind (`Runtime`, `Syntax`, `Fuel`, `Interrupted`, `StackOverflow`, `Memory`), the script's error value and a rendered `chunk:line: message`.
 
 **Tests.** `cargo test` runs unit tests in each crate, `crates/lantern/tests/host.rs` (limits, fuel, GC, determinism, natives, host yields) and `crates/lantern/tests/conformance.rs`, which runs every `tests/lua/*.lua` script. Scripts check themselves with `assert` and end by printing `<name> ok`. Scripts not starting with `-- lantern-only` must also pass under the reference `lua5.4` when it is installed.
+
+**Checks.** CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check`, clippy, `cargo test` with `lua5.4` installed, and the Sassy check. The Lua layout is a test in `crates/lantern-fmt/tests/fmt.rs`: every script in the tree must already be in the canonical layout. CI doesn't run the performance check, because shared runners are too noisy for it. To run the quick checks on every commit, install the hooks once per clone:
+
+```
+npx github:lloyd/sassy hook --run 'cargo fmt --all --check' --run 'cargo test -q -p lantern-fmt'
+```
 
 **Benchmarks.** `cargo run --release -p lantern-bench -- [--lua] [--check] [--save] [names]` runs the 15 workloads in `bench/workloads` in fresh VMs, 7 times each, and prints the fastest run time, compile time and peak VM memory; `--lua` adds `lua5.4` for comparison. `--check` fails if any workload's output changed, its time exceeds the baseline by 15% plus 0.5 ms, or its peak memory by 10%. `--save` rewrites `bench/baseline.lua`; with names, only those entries.
