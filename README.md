@@ -27,6 +27,7 @@ Lantern is the scripting language AI agents use to write adapters: short program
 4. **The dialect is fixed by this README.** It is Lua 5.4 except where Dialect and Standard library below say otherwise, and a difference they don't list is a bug. *Why:* agents learn one language and it must not move under them.
 5. **Performance is locked.** `cargo run --release -p lantern-bench -- --check` must pass before a change lands; the baseline moves only in a commit that says why. *Why:* speed lost silently is never found again.
 6. **Owner:** Lloyd Hilaiel accepts SOWs and amendments to Purpose and the rules.
+7. **Every change lands through a pull request, and the agent that opens it sees it through.** GitHub refuses direct pushes to `main`. The agent fixes failing checks, answers each review finding with a fix or a reason, then merges with a merge commit, never bypassing a check. It needs Lloyd's yes first for a new SOW or a change to Purpose or the rules, given in its session or by Lloyd on the pull request, and says there where it got it. Anything else merges once checks pass. *Why:* people decide what changes, and agents do the rest.
 
 ## How it works
 
