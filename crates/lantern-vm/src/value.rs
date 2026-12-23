@@ -354,16 +354,7 @@ mod tests {
         assert_eq!(v(-(1 << 24)).mul_inline(v(1 << 23)), Some(v(min)));
         assert_eq!(v(-3).mul_inline(v(5)), Some(v(-15)));
         assert!(!Value::NIL.is_big() && !Value::TRUE.is_big() && !Value::FALSE.is_big());
-        for f in [
-            0.0,
-            -0.0,
-            1.5,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NAN,
-            -f64::NAN,
-            f64::MIN_POSITIVE,
-        ] {
+        for f in [0.0, -0.0, 1.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -f64::NAN, f64::MIN_POSITIVE] {
             let v = Value::float(f);
             assert!(v.is_float());
             if f.is_nan() {

@@ -8,6 +8,8 @@ end
 table.sort(a)
 local ok = 1
 for i = 2, #a do
-  if a[i - 1] > a[i] then ok = 0 end
+  if a[i - 1] > a[i] then
+    ok = 0
+  end
 end
 print(a[1], a[#a], ok)

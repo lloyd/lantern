@@ -33,18 +33,8 @@ pub fn format(src: &[u8], style: &Style) -> Result<String, SyntaxError> {
     let toks = tokens(src)?;
     let comments = comments(src, &toks);
     let lines = src.iter().enumerate().filter(|(_, &c)| c == b'\n').map(|(i, _)| i as u32).collect();
-    let mut p = Printer {
-        src,
-        lines,
-        style,
-        toks: &toks,
-        comments: &comments,
-        next: 0,
-        level: 0,
-        fresh: true,
-        last_end: 0,
-        flat: false,
-    };
+    let mut p =
+        Printer { src, lines, style, toks: &toks, comments: &comments, next: 0, level: 0, fresh: true, last_end: 0, flat: false };
     let mut out = String::new();
     if src.first() == Some(&b'#') {
         let end = src.iter().position(|&c| c == b'\n').unwrap_or(src.len());

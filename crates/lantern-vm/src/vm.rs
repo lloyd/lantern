@@ -539,7 +539,11 @@ impl<H> Vm<H> {
     /// Names of every global, in iteration order.
     pub fn global_names(&mut self) -> Vec<String> {
         let g = self.globals();
-        self.heap.tables.items[g.as_index() as usize].entries(&self.ints.vals).into_iter().filter_map(|(k, _)| self.str_lossy(k)).collect()
+        self.heap.tables.items[g.as_index() as usize]
+            .entries(&self.ints.vals)
+            .into_iter()
+            .filter_map(|(k, _)| self.str_lossy(k))
+            .collect()
     }
 
     /// The table whose `__index` serves method calls on strings.
@@ -866,7 +870,8 @@ impl<H> Vm<H> {
             }
             Kind::Native => {
                 if v.payload() & NCLOSURE_BIT != 0 {
-                    let _ = write!(out, "function: native#{}", self.heap.nclosures.items[(v.payload() & !NCLOSURE_BIT) as usize].f);
+                    let _ =
+                        write!(out, "function: native#{}", self.heap.nclosures.items[(v.payload() & !NCLOSURE_BIT) as usize].f);
                 } else {
                     let _ = write!(out, "function: native#{}", v.payload());
                 }
@@ -1069,12 +1074,22 @@ impl<H> Vm<H> {
         self.call_inner(f, args, |vm, func, n| if n > 0 { vm.stack[func] } else { Value::NIL })
     }
 
-    fn call_inner<R>(&mut self, f: Value, args: &[Value], collect: impl FnOnce(&mut Self, usize, usize) -> R) -> Result<R, Error> {
+    fn call_inner<R>(
+        &mut self,
+        f: Value,
+        args: &[Value],
+        collect: impl FnOnce(&mut Self, usize, usize) -> R,
+    ) -> Result<R, Error> {
         self.check_native_stack()?;
-        let func = self.top.max(self.frames.last().map(|fr| {
-            // SAFETY: as in where_.
-            fr.base + unsafe { (*fr.proto).max_stack }
-        }).unwrap_or(0));
+        let func = self.top.max(
+            self.frames
+                .last()
+                .map(|fr| {
+                    // SAFETY: as in where_.
+                    fr.base + unsafe { (*fr.proto).max_stack }
+                })
+                .unwrap_or(0),
+        );
         self.ensure_stack(func + args.len() + 1 + STACK_SLACK);
         self.stack[func] = f;
         self.stack[func + 1..func + 1 + args.len()].copy_from_slice(args);
@@ -1360,7 +1375,13 @@ impl<H> Vm<H> {
         })))
     }
 
-    pub(crate) fn arith_meta(&mut self, op: Arith, a: Value, b: Value, regs: (Option<usize>, Option<usize>)) -> Result<Value, Error> {
+    pub(crate) fn arith_meta(
+        &mut self,
+        op: Arith,
+        a: Value,
+        b: Value,
+        regs: (Option<usize>, Option<usize>),
+    ) -> Result<Value, Error> {
         if let Some(r) = self.arith_num(op, a, b) {
             return r;
         }
@@ -1615,7 +1636,15 @@ impl<H> Vm<H> {
 
     /// Resumes the coroutine `id` was waiting on with the host's answer, then
     /// hands its outcome to `id`'s `coroutine.resume` or `wrap` call site.
-    fn continue_awaiting(&mut self, id: u32, inner: u32, wrap: bool, args: &[Value], slot: usize, wanted: i32) -> Result<Outcome, Error> {
+    fn continue_awaiting(
+        &mut self,
+        id: u32,
+        inner: u32,
+        wrap: bool,
+        args: &[Value],
+        slot: usize,
+        wanted: i32,
+    ) -> Result<Outcome, Error> {
         self.heap.coroutines.items[inner as usize].host_wait = false;
         let r = self.resume(Value::thread(inner), args)?;
         if self.host_yield {
@@ -1727,7 +1756,11 @@ impl<H> Vm<H> {
                 self.heap.coroutines.items[id as usize].status = CoStatus::Dead;
                 self.heap.coroutines.items[id as usize].awaiting = None;
                 match e.kind() {
-                    ErrorKind::Runtime | ErrorKind::StackOverflow | ErrorKind::Memory | ErrorKind::Fuel | ErrorKind::Interrupted => Ok(Err(e.value())),
+                    ErrorKind::Runtime
+                    | ErrorKind::StackOverflow
+                    | ErrorKind::Memory
+                    | ErrorKind::Fuel
+                    | ErrorKind::Interrupted => Ok(Err(e.value())),
                     _ => Err(e),
                 }
             }
@@ -1849,8 +1882,10 @@ fn verify(p: &Proto, children: &[Rc<LProto>]) -> Result<(), String> {
         let i = p.code[pc];
         let o = Op::from_u8(op(i)).ok_or("unknown opcode")?;
         let (ra, rb, rc) = (a(i), b(i), c(i));
-        if matches!(o, Op::Eq | Op::Lt | Op::Le | Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI | Op::Test | Op::TestSet)
-            && p.code.get(pc + 1).and_then(|&j| Op::from_u8(op(j))) != Some(Op::Jmp)
+        if matches!(
+            o,
+            Op::Eq | Op::Lt | Op::Le | Op::EqK | Op::EqI | Op::LtI | Op::LeI | Op::GtI | Op::GeI | Op::Test | Op::TestSet
+        ) && p.code.get(pc + 1).and_then(|&j| Op::from_u8(op(j))) != Some(Op::Jmp)
         {
             return Err("test not followed by a jump".into());
         }
@@ -1892,7 +1927,17 @@ fn verify(p: &Proto, children: &[Rc<LProto>]) -> Result<(), String> {
                 kidx(rb)?;
                 reg(rc)?;
             }
-            Op::GetTable | Op::SetTable | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::Pow | Op::Eq | Op::Lt | Op::Le => {
+            Op::GetTable
+            | Op::SetTable
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Mod
+            | Op::Pow
+            | Op::Eq
+            | Op::Lt
+            | Op::Le => {
                 reg(ra)?;
                 reg(rb)?;
                 reg(rc)?;

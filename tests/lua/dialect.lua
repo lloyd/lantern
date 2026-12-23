@@ -1,6 +1,8 @@
 -- lantern-only: behaviour that is the dialect's contract and differs from Lua 5.4.
 local function eq(a, b, msg)
-  if a ~= b then error((msg or "eq") .. ": expected " .. tostring(b) .. ", got " .. tostring(a), 2) end
+  if a ~= b then
+    error((msg or "eq") .. ": expected " .. tostring(b) .. ", got " .. tostring(a), 2)
+  end
 end
 
 -- integers are 64-bit as in Lua 5.4; floats still print every digit
@@ -16,15 +18,35 @@ eq(tostring(1 / 0), "inf")
 eq(tostring(100 / 2), "50.0")
 
 -- no string <-> number coercion
-local ok, err = pcall(function() return "10" + 1 end)
+local ok, err = pcall(function()
+  return "10" + 1
+end)
 eq(ok, false)
-ok, err = pcall(function() return ("5"):rep("2") end)
+ok, err = pcall(function()
+  return ("5"):rep("2")
+end)
 eq(ok, false)
 eq("1" == 1, false)
 
 -- the sandbox surface: these are absent
-local absent = { next, unpack, rawlen, xpcall, load, loadstring, dofile, require,
-  collectgarbage, io, os, debug, utf8, package, _G, _VERSION }
+local absent = {
+  next,
+  unpack,
+  rawlen,
+  xpcall,
+  load,
+  loadstring,
+  dofile,
+  require,
+  collectgarbage,
+  io,
+  os,
+  debug,
+  utf8,
+  package,
+  _G,
+  _VERSION,
+}
 eq(#absent, 0)
 eq(math.tointeger, nil)
 eq(math.type, nil)
@@ -33,14 +55,20 @@ eq(string.pack, nil)
 
 -- library members iterate in registration order
 local names = {}
-for k in pairs(table) do names[#names + 1] = k end
+for k in pairs(table) do
+  names[#names + 1] = k
+end
 eq(names[1] .. names[2] .. names[3], "insertremovesort")
 
 -- pairs order is insertion order for new keys, deterministic across runs
 local t = {}
-t.zeta = 1; t.alpha = 2; t.mid = 3
+t.zeta = 1
+t.alpha = 2
+t.mid = 3
 local order = ""
-for k in pairs(t) do order = order .. k .. " " end
+for k in pairs(t) do
+  order = order .. k .. " "
+end
 eq(order, "zeta alpha mid ")
 
 -- random streams are reproducible

@@ -8,8 +8,8 @@ fn narrow(src: &str, width: usize) -> String {
     format(src.as_bytes(), &Style { indent: 2, width }).unwrap()
 }
 
-/// Every script in the tree formats to the same program, and formatting the
-/// result changes nothing.
+/// Every script in the tree is in the canonical layout, formats to the same
+/// program in any style, and formatting the result changes nothing.
 #[test]
 fn every_script_keeps_its_meaning_and_settles() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -21,6 +21,7 @@ fn every_script_keeps_its_meaning_and_settles() {
                 continue;
             }
             let src = std::fs::read(&path).unwrap();
+            assert!(is_canonical(&src), "{}: run `lantern --fmt` on it", path.display());
             for style in [Style::default(), Style { indent: 4, width: 40 }] {
                 let once = format(&src, &style).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 let twice = format(once.as_bytes(), &style).unwrap();
@@ -30,6 +31,11 @@ fn every_script_keeps_its_meaning_and_settles() {
         }
     }
     assert!(n >= 20, "only {n} scripts found");
+    assert!(is_canonical(&std::fs::read(format!("{root}/bench/baseline.lua")).unwrap()), "bench/baseline.lua");
+}
+
+fn is_canonical(src: &[u8]) -> bool {
+    format(src, &Style::default()).is_ok_and(|out| out.as_bytes() == src)
 }
 
 #[test]

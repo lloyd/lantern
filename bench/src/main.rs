@@ -108,7 +108,8 @@ fn quote(s: &str) -> String {
 /// Writes the baseline: the workloads just run, plus the existing entries
 /// of any that were not, so `--save name` moves only that workload.
 fn save_baseline(results: &BTreeMap<String, Result_>, old: &BTreeMap<String, (f64, usize, String)>) {
-    let mut rows: BTreeMap<&str, (f64, usize, &str)> = old.iter().map(|(n, (ms, kb, out))| (n.as_str(), (*ms, *kb, out.as_str()))).collect();
+    let mut rows: BTreeMap<&str, (f64, usize, &str)> =
+        old.iter().map(|(n, (ms, kb, out))| (n.as_str(), (*ms, *kb, out.as_str()))).collect();
     for (name, r) in results {
         rows.insert(name, (r.run_ms, r.peak_kb, &r.output));
     }
@@ -118,6 +119,7 @@ fn save_baseline(results: &BTreeMap<String, Result_>, old: &BTreeMap<String, (f6
         s.push_str(&format!("  {name} = {{ ms = {ms:.1}, kb = {kb}, out = {} }},\n", quote(out)));
     }
     s.push_str("}\n");
+    let s = lantern::format(s.as_bytes(), &lantern::Style::default()).expect("the baseline is valid Lua");
     std::fs::write(root().join("baseline.lua"), s).unwrap();
 }
 
@@ -149,7 +151,10 @@ fn main() -> ExitCode {
     let base = load_baseline(&mut vm);
     let mut results = BTreeMap::new();
     let mut failures = Vec::new();
-    println!("{:<11} {:>9} {:>9} {:>9} {:>10} {:>9} {:>7}", "workload", "run ms", "base ms", "compile", "peak KB", "lua ms", "vs lua");
+    println!(
+        "{:<11} {:>9} {:>9} {:>9} {:>10} {:>9} {:>7}",
+        "workload", "run ms", "base ms", "compile", "peak KB", "lua ms", "vs lua"
+    );
     let mut geo = (0.0f64, 0usize);
     for p in &paths {
         let name = p.file_stem().unwrap().to_str().unwrap().to_string();

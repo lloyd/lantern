@@ -1,7 +1,7 @@
 local Vec = {}
 Vec.__index = Vec
 function Vec.new(x, y)
-  return setmetatable({ x = x, y = y }, Vec)
+  return setmetatable({x = x, y = y}, Vec)
 end
 function Vec:add(o)
   return Vec.new(self.x + o.x, self.y + o.y)

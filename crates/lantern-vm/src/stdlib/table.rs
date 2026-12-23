@@ -2,8 +2,8 @@
 //! through `__index`, `__newindex` and `__len` like the reference.
 
 use crate::error::Error;
-use crate::value::Value;
 use crate::fmt::fmt_number;
+use crate::value::Value;
 use crate::vm::{Args, NativeFn, Vm, MAX_STR_LEN};
 
 /// Most values `table.unpack` returns: each lands on the value stack.
@@ -176,7 +176,11 @@ fn sort<H>(vm: &mut Vm<H>, a: Args) -> Result<(), Error> {
         vm.charge(n as u64 * log / 4)?;
         let ints = &vm.ints;
         merge_sort(&mut items, |x, y| {
-            Ok::<_, ()>(if x.is_int() && y.is_int() { x.as_int() < y.as_int() } else { ints.cmp(x, y) == Some(std::cmp::Ordering::Less) })
+            Ok::<_, ()>(if x.is_int() && y.is_int() {
+                x.as_int() < y.as_int()
+            } else {
+                ints.cmp(x, y) == Some(std::cmp::Ordering::Less)
+            })
         })
         .ok();
     } else if comp.is_nil() && items.iter().all(|v| v.is_str()) {

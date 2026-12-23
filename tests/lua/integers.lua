@@ -1,6 +1,8 @@
 -- 64-bit integers: range, wraparound, conversions, comparisons and keys.
 local function eq(a, b, msg)
-  if a ~= b then error((msg or "eq") .. ": expected " .. tostring(b) .. ", got " .. tostring(a), 2) end
+  if a ~= b then
+    error((msg or "eq") .. ": expected " .. tostring(b) .. ", got " .. tostring(a), 2)
+  end
 end
 
 local max, min = math.maxinteger, math.mininteger
@@ -84,8 +86,11 @@ eq(string.format("%q", min), "0x8000000000000000")
 eq(string.format("%q", id), "1234567890123456789")
 eq(string.format("%s", id), "1234567890123456789")
 eq("id=" .. id, "id=1234567890123456789")
-eq(table.concat({ id, max }, ","), "1234567890123456789,9223372036854775807")
-eq(select(2, pcall(string.format, "%d", 2.0 ^ 63)), "bad argument #2 to 'string.format' (number has no integer representation)")
+eq(table.concat({id, max}, ","), "1234567890123456789,9223372036854775807")
+eq(
+  select(2, pcall(string.format, "%d", 2.0 ^ 63)),
+  "bad argument #2 to 'string.format' (number has no integer representation)"
+)
 
 -- table keys: big integers and their float twins are the same key
 local t = {}
@@ -106,40 +111,66 @@ for k, v in pairs(t) do
 end
 eq(n, 3)
 local order = {}
-local u = { [max] = 1, [p47] = 2, [-id] = 3, [5] = 4, [id] = 5 }
-for k in pairs(u) do order[#order + 1] = k end
+local u = {[max] = 1, [p47] = 2, [-id] = 3, [5] = 4, [id] = 5}
+for k in pairs(u) do
+  order[#order + 1] = k
+end
 eq(#order, 5)
 local keys = {}
-for _, k in ipairs(order) do keys[k] = true end
+for _, k in ipairs(order) do
+  keys[k] = true
+end
 eq(keys[max] and keys[p47] and keys[-id] and keys[5] and keys[id], true)
 
 -- numeric for loops at the edges of the range
 local count = 0
-for i = max - 2, max do count = count + 1 end
+for i = max - 2, max do
+  count = count + 1
+end
 eq(count, 3)
 count = 0
-for i = min, min + 2 do count = count + 1 end
+for i = min, min + 2 do
+  count = count + 1
+end
 eq(count, 3)
 count = 0
-for i = min + 1, min, -1 do count = count + 1 end
+for i = min + 1, min, -1 do
+  count = count + 1
+end
 eq(count, 2)
 count = 0
-for i = max - 10, max, 5 do count = count + 1 end
+for i = max - 10, max, 5 do
+  count = count + 1
+end
 eq(count, 3)
 count = 0
-for i = 1, 2.0 ^ 70 do count = count + 1 if count == 5 then break end end
+for i = 1, 2.0 ^ 70 do
+  count = count + 1
+  if count == 5 then
+    break
+  end
+end
 eq(count, 5)
 count = 0
-for i = 1, -(2.0 ^ 70) do count = count + 1 end
+for i = 1, -(2.0 ^ 70) do
+  count = count + 1
+end
 eq(count, 0)
 local last
-for i = p47 - 2, p47 + 2 do last = i end
+for i = p47 - 2, p47 + 2 do
+  last = i
+end
 eq(last, p47 + 2)
 
 -- sorting and random stay exact
-local arr = { id, 3, max, -id, min, p47 }
+local arr = {id, 3, max, -id, min, p47}
 table.sort(arr)
-eq(arr[1], min) eq(arr[2], -id) eq(arr[3], 3) eq(arr[4], p47) eq(arr[5], id) eq(arr[6], max)
+eq(arr[1], min)
+eq(arr[2], -id)
+eq(arr[3], 3)
+eq(arr[4], p47)
+eq(arr[5], id)
+eq(arr[6], max)
 local r = math.random(max - 10, max)
 eq(r >= max - 10 and r <= max, true)
 r = math.random(min, max)

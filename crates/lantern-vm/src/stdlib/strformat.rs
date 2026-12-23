@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn floats_match_c() {
-        assert_eq!(f(3.14159, b'f', Some(2)), "3.14");
+        assert_eq!(f(1.23456, b'f', Some(2)), "1.23");
         assert_eq!(f(2.5, b'f', Some(0)), "2");
         assert_eq!(f(1234.5, b'e', None), "1.234500e+03");
         assert_eq!(f(0.0001, b'g', None), "0.0001");

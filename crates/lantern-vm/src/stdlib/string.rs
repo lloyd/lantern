@@ -189,7 +189,9 @@ fn scan<H>(vm: &mut Vm<H>, s: Value, p: Value, init: usize) -> Result<Option<Fou
         let r = loop {
             match m.try_at(s1, anchor as usize) {
                 Err(e) => break Err(e),
-                Ok(Some(e)) => break m.captures(s1, e, true).map(|caps| Some(Found { start: s1, end: e, caps, level: m.level() })),
+                Ok(Some(e)) => {
+                    break m.captures(s1, e, true).map(|caps| Some(Found { start: s1, end: e, caps, level: m.level() }))
+                }
                 Ok(None) => {}
             }
             s1 += 1;
@@ -401,7 +403,16 @@ fn add_s<H>(vm: &mut Vm<H>, m: &Matcher, src: &[u8], repl: &[u8], s: usize, e: u
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_value<H>(vm: &mut Vm<H>, m: &Matcher, s: Value, repl: Value, src: &[u8], ms: usize, me: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+fn add_value<H>(
+    vm: &mut Vm<H>,
+    m: &Matcher,
+    s: Value,
+    repl: Value,
+    src: &[u8],
+    ms: usize,
+    me: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
     let caps = m.captures(ms, me, true).map_err(|x| pat_error(vm, x))?;
     let v = if repl.is_table() {
         let k = push_cap(vm, s, caps[0])?;

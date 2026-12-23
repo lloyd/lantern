@@ -568,16 +568,19 @@ mod tests {
 
     #[test]
     fn numbers() {
-        assert_eq!(toks("3 0x10 1.5 5. .5 1e2 1.e5 007").unwrap(), vec![
-            Tok::Int(3),
-            Tok::Int(16),
-            Tok::Float(1.5),
-            Tok::Float(5.0),
-            Tok::Float(0.5),
-            Tok::Float(100.0),
-            Tok::Float(1e5),
-            Tok::Int(7)
-        ]);
+        assert_eq!(
+            toks("3 0x10 1.5 5. .5 1e2 1.e5 007").unwrap(),
+            vec![
+                Tok::Int(3),
+                Tok::Int(16),
+                Tok::Float(1.5),
+                Tok::Float(5.0),
+                Tok::Float(0.5),
+                Tok::Float(100.0),
+                Tok::Float(1e5),
+                Tok::Int(7)
+            ]
+        );
         assert_eq!(toks("99999999999999999999").unwrap(), vec![Tok::Float(1e20)]);
         assert_eq!(toks("0xffffffffffffffff").unwrap(), vec![Tok::Int(-1)]);
         assert!(toks("3abc").unwrap_err().starts_with("malformed number"));
@@ -599,12 +602,10 @@ mod tests {
 
     #[test]
     fn operators_and_comments() {
-        assert_eq!(toks("a ~= b -- c\n--[[ x\n]] ...").unwrap(), vec![
-            Tok::Name(b"a".to_vec()),
-            Tok::NotEq,
-            Tok::Name(b"b".to_vec()),
-            Tok::DotDotDot
-        ]);
+        assert_eq!(
+            toks("a ~= b -- c\n--[[ x\n]] ...").unwrap(),
+            vec![Tok::Name(b"a".to_vec()), Tok::NotEq, Tok::Name(b"b".to_vec()), Tok::DotDotDot]
+        );
         assert_eq!(toks("~").unwrap_err(), "unexpected character '~'");
         assert_eq!(toks("&").unwrap_err(), "unexpected character '&'");
         assert_eq!(toks("//").unwrap(), vec![Tok::Slash, Tok::Slash]);

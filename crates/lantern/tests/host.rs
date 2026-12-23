@@ -163,7 +163,8 @@ fn vararg_work_is_bounded() {
     let e = vm.exec(b"local t = {} for i = 1, 50000 do t[i] = i end local function f(...) return select('#', ...) end return f(table.unpack(t))", None).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Fuel, "{e}");
     let mut vm = vm_with(Limits { max_memory: 4 << 20, ..Limits::default() });
-    let e = vm.exec(b"local t = {} for i = 1, 100 do t[i] = string.rep('x', 100000) end return table.concat(t)", None).unwrap_err();
+    let e =
+        vm.exec(b"local t = {} for i = 1, 100 do t[i] = string.rep('x', 100000) end return table.concat(t)", None).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Memory, "{e}");
     let mut vm = vm_with(Limits::default());
     let e = vm.exec(b"return table.unpack({}, 1, 2000000)", None).unwrap_err();
@@ -306,7 +307,8 @@ fn big_integers_cross_the_host_boundary() {
     let mut vm = vm_with(Limits::default());
     let id = vm.int(1_234_567_890_123_456_789);
     vm.set_global("id", id);
-    let r = vm.exec(b"return id + 1, tostring(id), id == 1234567890123456789, math.maxinteger + 1 == math.mininteger", None).unwrap();
+    let r =
+        vm.exec(b"return id + 1, tostring(id), id == 1234567890123456789, math.maxinteger + 1 == math.mininteger", None).unwrap();
     assert_eq!(vm.to_int(r[0]), Some(1_234_567_890_123_456_790));
     assert_eq!(vm.str_lossy(r[1]).unwrap(), "1234567890123456789");
     assert_eq!((r[2], r[3]), (Value::TRUE, Value::TRUE));
@@ -489,9 +491,7 @@ fn a_wrap_that_fails_after_a_host_yield_raises_at_its_call() {
 fn only_the_host_resumes_a_coroutine_waiting_on_it() {
     let mut vm = vm_with(Limits::default());
     vm.register("fetch", fetch);
-    let a = vm
-        .load(b"inner = coroutine.create(function() return fetch('a') end) return coroutine.resume(inner)", None)
-        .unwrap();
+    let a = vm.load(b"inner = coroutine.create(function() return fetch('a') end) return coroutine.resume(inner)", None).unwrap();
     let b = vm.load(b"return coroutine.resume(inner)", None).unwrap();
     let (a, b) = (vm.new_coroutine(a), vm.new_coroutine(b));
     vm.pin(a);
