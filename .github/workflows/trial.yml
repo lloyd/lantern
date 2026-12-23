@@ -1,0 +1,13 @@
+name: trial
+on: pull_request
+permissions: { contents: read, pull-requests: write }
+jobs:
+  with-ai:
+    uses: lloyd/sassy/.github/workflows/sassy.yml@ai-review
+    with: { model: gemini-4-carbon }
+    secrets: { llm-key: '${{ secrets.SASSY_LLM_KEY }}' }
+  no-key:
+    uses: lloyd/sassy/.github/workflows/sassy.yml@ai-review
+    with: { model: gemini-4-carbon }
+  no-model:
+    uses: lloyd/sassy/.github/workflows/sassy.yml@ai-review
