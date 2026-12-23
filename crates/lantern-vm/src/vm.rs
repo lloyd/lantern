@@ -26,7 +26,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { fuel: 5_000_000, max_call_depth: 256, max_memory: 0, slice: 0 }
+        Limits { fuel: 10_000_000, max_call_depth: 256, max_memory: 0, slice: 0 }
     }
 }
 
